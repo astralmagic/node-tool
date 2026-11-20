@@ -3904,6 +3904,20 @@ fn writeJsonIndexFile(allocator: std.mem.Allocator, dir_path: []const u8, nodes:
     try writeFileAtomic(path, out.items);
 }
 
+fn isValidShellIdentifier(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name, 0..) |c, idx| {
+        const is_alpha = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or c == '_';
+        const is_digit = c >= '0' and c <= '9';
+        if (idx == 0) {
+            if (!is_alpha) return false;
+        } else {
+            if (!is_alpha and !is_digit) return false;
+        }
+    }
+    return true;
+}
+
 fn renderNodeEnvAlloc(allocator: std.mem.Allocator, raw_json: []const u8) ![]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{});
     defer parsed.deinit();
@@ -3915,6 +3929,7 @@ fn renderNodeEnvAlloc(allocator: std.mem.Allocator, raw_json: []const u8) ![]u8 
     while (it.next()) |entry| {
         if (entry.key_ptr.*.len == 0) continue;
         if (entry.key_ptr.*[0] == '_') continue;
+        if (!isValidShellIdentifier(entry.key_ptr.*)) continue;
         if (entry.value_ptr.* == .null) continue;
         const rendered = try jsonValueToPlainStringAlloc(allocator, entry.value_ptr.*);
         defer allocator.free(rendered);
@@ -3927,12 +3942,12 @@ fn renderNodeEnvAlloc(allocator: std.mem.Allocator, raw_json: []const u8) ![]u8 
     var out = std.ArrayList(u8){};
     defer out.deinit(allocator);
     const writer = out.writer(allocator);
-    try writer.writeAll("WT_NODE_ENV_FIELDS=");
+    try writer.writeAll("WT_NODE_ENV_FIELDS='");
     for (keys.items, 0..) |key, idx| {
         if (idx > 0) try writer.writeByte(' ');
         try writer.writeAll(key);
     }
-    try writer.writeByte('\n');
+    try writer.writeAll("'\n");
 
     for (keys.items) |key| {
         const value = parsed.value.object.get(key).?;
@@ -3972,6 +3987,7 @@ fn renderFancyssNodeEnvAlloc(allocator: std.mem.Allocator, node_id: []const u8, 
     if (fields_csv) |csv| {
         var it = std.mem.tokenizeAny(u8, csv, ", \t\r\n");
         while (it.next()) |field| {
+            if (!isValidShellIdentifier(field)) continue;
             try fields.append(allocator, .{
                 .export_name = try allocator.dupe(u8, field),
                 .store_name = try allocator.dupe(u8, fancyssResolveStoreField(field)),
@@ -3982,6 +3998,7 @@ fn renderFancyssNodeEnvAlloc(allocator: std.mem.Allocator, node_id: []const u8, 
         while (it.next()) |entry| {
             if (entry.key_ptr.*.len == 0) continue;
             if (entry.key_ptr.*[0] == '_') continue;
+            if (!isValidShellIdentifier(entry.key_ptr.*)) continue;
             if (entry.value_ptr.* == .null) continue;
             try fields.append(allocator, .{
                 .export_name = try allocator.dupe(u8, entry.key_ptr.*),
