@@ -552,6 +552,7 @@ const ImportHints = struct {
     source_tag: []u8 = "",
     type_id: []u8 = "",
     server: []u8 = "",
+    port: []u8 = "",
     source_scope: ?[]u8 = null,
 
     fn deinit(self: *ImportHints, allocator: std.mem.Allocator) void {
@@ -565,6 +566,7 @@ const ImportHints = struct {
         if (self.source_tag.len > 0) allocator.free(self.source_tag);
         if (self.type_id.len > 0) allocator.free(self.type_id);
         if (self.server.len > 0) allocator.free(self.server);
+        if (self.port.len > 0) allocator.free(self.port);
         if (self.source_scope) |value| allocator.free(value);
     }
 };
@@ -2490,6 +2492,7 @@ const ReuseIndex = struct {
     owned_keys: std.ArrayList([]u8),
     by_id: std.StringHashMap(usize),
     by_identity: std.StringHashMap(std.ArrayListUnmanaged(usize)),
+    by_scope_name_endpoint: std.StringHashMap(std.ArrayListUnmanaged(usize)),
     by_scope_name_server: std.StringHashMap(std.ArrayListUnmanaged(usize)),
     by_profile_name: std.StringHashMap(std.ArrayListUnmanaged(usize)),
     by_profile_secondary: std.StringHashMap(std.ArrayListUnmanaged(usize)),
@@ -2503,6 +2506,7 @@ const ReuseIndex = struct {
             .owned_keys = std.ArrayList([]u8){},
             .by_id = std.StringHashMap(usize).init(allocator),
             .by_identity = std.StringHashMap(std.ArrayListUnmanaged(usize)).init(allocator),
+            .by_scope_name_endpoint = std.StringHashMap(std.ArrayListUnmanaged(usize)).init(allocator),
             .by_scope_name_server = std.StringHashMap(std.ArrayListUnmanaged(usize)).init(allocator),
             .by_profile_name = std.StringHashMap(std.ArrayListUnmanaged(usize)).init(allocator),
             .by_profile_secondary = std.StringHashMap(std.ArrayListUnmanaged(usize)).init(allocator),
@@ -2522,6 +2526,11 @@ const ReuseIndex = struct {
                 const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}\x1f{s}\x1f{s}", .{ node.source_scope, node.name, node.type_id, node.server });
                 try idx.owned_keys.append(allocator, k);
                 try idx.appendBucket(&idx.by_scope_name_server, k, i);
+                if (node.port.len > 0) {
+                    const endpoint = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ k, node.port });
+                    try idx.owned_keys.append(allocator, endpoint);
+                    try idx.appendBucket(&idx.by_scope_name_endpoint, endpoint, i);
+                }
             }
             if (node.profile_id.len > 0 and node.name.len > 0) {
                 const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ node.profile_id, node.name });
@@ -2563,6 +2572,7 @@ const ReuseIndex = struct {
 
     fn deinit(self: *ReuseIndex) void {
         deinitBucketMap(self.allocator, &self.by_identity);
+        deinitBucketMap(self.allocator, &self.by_scope_name_endpoint);
         deinitBucketMap(self.allocator, &self.by_scope_name_server);
         deinitBucketMap(self.allocator, &self.by_profile_name);
         deinitBucketMap(self.allocator, &self.by_profile_secondary);
@@ -2640,9 +2650,12 @@ const ReuseIndex = struct {
 
     const FuzzyTier = enum {
         secondary,
+        name_endpoint,
         name_server,
         name_only,
     };
+
+    const fuzzy_tiers = [_]FuzzyTier{ .secondary, .name_endpoint, .name_server, .name_only };
 
     fn resolveFuzzyTier(self: *const ReuseIndex, allocator: std.mem.Allocator, hints: ImportHints, claimed_ids: *const std.StringHashMap(void), tier: FuzzyTier) !?usize {
         switch (tier) {
@@ -2659,6 +2672,15 @@ const ReuseIndex = struct {
                         const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ scope, secondary });
                         defer allocator.free(k);
                         if (self.uniqueUnclaimed(&self.by_scope_secondary, k, claimed_ids)) |i| return i;
+                    }
+                }
+            },
+            .name_endpoint => {
+                if (hints.source_scope) |scope| {
+                    if (hints.name.len > 0 and hints.server.len > 0 and hints.port.len > 0) {
+                        const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}\x1f{s}\x1f{s}\x1f{s}", .{ scope, hints.name, hints.type_id, hints.server, hints.port });
+                        defer allocator.free(k);
+                        if (self.uniqueUnclaimed(&self.by_scope_name_endpoint, k, claimed_ids)) |i| return i;
                     }
                 }
             },
@@ -2686,7 +2708,7 @@ const ReuseIndex = struct {
     }
 
     fn resolveFuzzy(self: *const ReuseIndex, allocator: std.mem.Allocator, hints: ImportHints, claimed_ids: *const std.StringHashMap(void)) !?usize {
-        inline for (.{ FuzzyTier.secondary, FuzzyTier.name_server, FuzzyTier.name_only }) |tier| {
+        inline for (fuzzy_tiers) |tier| {
             if (try self.resolveFuzzyTier(allocator, hints, claimed_ids, tier)) |i| return i;
         }
         return null;
@@ -3281,15 +3303,15 @@ fn importNodeBatch(
                 try putOwnedKeySet(allocator, claimed_ids, reuse_index.nodes[idx].id);
             }
         }
-        // Phase 2: stratified batch-wide 1-to-1 fuzzy matching (secondary -> name+server -> name-only)
-        // so weaker name-only matches can never preempt stronger server/config matches regardless of input order.
+        // Match each tier across the entire batch. Reserve stable endpoints before
+        // considering port edits, so a credential change cannot lose its original ID.
         if (allow_fuzzy_match and reuse_index.nodes.len > 0) {
             const proposed = try allocator.alloc(?usize, docs.len);
             defer allocator.free(proposed);
             const hit_counts = try allocator.alloc(usize, reuse_index.nodes.len);
             defer allocator.free(hit_counts);
 
-            inline for (.{ ReuseIndex.FuzzyTier.secondary, ReuseIndex.FuzzyTier.name_server, ReuseIndex.FuzzyTier.name_only }) |tier| {
+            inline for (ReuseIndex.fuzzy_tiers) |tier| {
                 @memset(proposed, null);
                 @memset(hit_counts, 0);
                 for (hints_list, 0..) |hints, i| {
@@ -6899,14 +6921,16 @@ fn extractDerivedImportHints(allocator: std.mem.Allocator, raw_json: []const u8,
     errdefer allocator.free(identity);
 
     const type_id = try jsonGetStringAlloc(arena, obj, "type");
-    const server = if (std.mem.eql(u8, type_id, "6"))
-        try jsonGetStringAlloc(arena, obj, "naive_server")
+    const fields: struct { server: []const u8, port: []const u8 } = if (std.mem.eql(u8, type_id, "6"))
+        .{ .server = "naive_server", .port = "naive_port" }
     else if (std.mem.eql(u8, type_id, "8"))
-        try jsonGetStringAlloc(arena, obj, "hy2_server")
+        .{ .server = "hy2_server", .port = "hy2_port" }
     else if (std.mem.eql(u8, type_id, "9"))
-        try jsonGetStringAlloc(arena, obj, "anytls_server")
+        .{ .server = "anytls_server", .port = "anytls_port" }
     else
-        try jsonGetStringAlloc(arena, obj, "server");
+        .{ .server = "server", .port = "port" };
+    const server = try jsonGetStringAlloc(arena, obj, fields.server);
+    const port = try jsonGetStringAlloc(arena, obj, fields.port);
     const source_tag = deriveSourceTag(group, source);
 
     return .{
@@ -6920,6 +6944,7 @@ fn extractDerivedImportHints(allocator: std.mem.Allocator, raw_json: []const u8,
         .source_tag = if (source_tag.len > 0) try allocator.dupe(u8, source_tag) else "",
         .type_id = if (type_id.len > 0) try allocator.dupe(u8, type_id) else "",
         .server = if (server.len > 0) try allocator.dupe(u8, server) else "",
+        .port = if (port.len > 0) try allocator.dupe(u8, port) else "",
         .source_scope = if (source_scope.len > 0) try allocator.dupe(u8, source_scope) else null,
     };
 }
@@ -6941,6 +6966,7 @@ fn extractImportHints(allocator: std.mem.Allocator, raw_json: []const u8) !Impor
         .source_tag = if (source_tag.len > 0) try allocator.dupe(u8, source_tag) else "",
         .type_id = (try extractStringFieldAlloc(allocator, raw_json, "type")) orelse "",
         .server = (try extractStringFieldAlloc(allocator, raw_json, "server")) orelse "",
+        .port = (try extractStringFieldAlloc(allocator, raw_json, "port")) orelse "",
         .source_scope = try extractStringFieldAlloc(allocator, raw_json, "_source_scope"),
     };
 }
@@ -8034,4 +8060,43 @@ test "stratified batch match keeps original server on existing id regardless of 
         const idx3 = findNodeIndexById(state.nodes, "3") orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("sg3.example.com", state.nodes[idx3].server);
     }
+}
+
+test "port-specific reuse survives password rotation on a shared host" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\{"name":"HK","type":"5","server":"hk.example","port":"443","password":"old","_source":"subscribe","_profile_id":"1"}
+    ;
+    const other =
+        \\{"name":"HK","type":"5","server":"hk.example","port":"8443","password":"other","_source":"subscribe","_profile_id":"1"}
+    ;
+    const edited =
+        \\{"name":"HK","type":"5","server":"hk.example","port":"443","password":"new","_source":"subscribe","_profile_id":"1"}
+    ;
+    const normalized = try normalizeNodeJsonForWriteAlloc(alloc, raw, "2", null, null);
+    defer alloc.free(normalized);
+    var original = try parseNodeRecordFromRawJson(alloc, normalized);
+    defer original.deinit(alloc);
+    var index = try ReuseIndex.init(alloc, &.{original});
+    defer index.deinit();
+    var claimed = std.StringHashMap(void).init(alloc);
+    defer freeKeySet(alloc, &claimed);
+    var reserved = std.StringHashMap(void).init(alloc);
+    defer freeKeySet(alloc, &reserved);
+    var state = SchemaState{
+        .nodes = try alloc.alloc(NodeRecord, 0),
+        .current_id = try alloc.dupe(u8, "2"),
+        .current_identity = try alloc.dupe(u8, original.identity),
+        .failover_id = try alloc.dupe(u8, ""),
+        .failover_identity = try alloc.dupe(u8, ""),
+        .next_id = 3,
+    };
+    defer state.deinit(alloc);
+    _ = try importNodeBatch(alloc, &state, &[_][]const u8{ other, edited }, .{ .reuse_ids = true }, "tail", &index, &claimed, &reserved, true);
+    try reconcileReferenceState(alloc, &state);
+    try std.testing.expectEqualStrings("2", state.current_id);
+    try std.testing.expectEqualStrings("3", state.nodes[0].id);
+    try std.testing.expectEqualStrings("2", state.nodes[1].id);
+    try std.testing.expectEqualStrings("443", state.nodes[1].port);
+    try std.testing.expectEqual(@as(u64, 2), state.nodes[1].rev);
 }
