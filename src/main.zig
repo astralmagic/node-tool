@@ -6884,9 +6884,9 @@ fn extractDerivedImportHints(allocator: std.mem.Allocator, raw_json: []const u8,
 }
 
 fn extractImportHints(allocator: std.mem.Allocator, raw_json: []const u8) !ImportHints {
-    const group = (try extractStringFieldAlloc(allocator, raw_json, "group")) orelse "";
+    const group: []u8 = (try extractStringFieldAlloc(allocator, raw_json, "group")) orelse "";
     defer if (group.len > 0) allocator.free(group);
-    const source = (try extractStringFieldAlloc(allocator, raw_json, "_source")) orelse "";
+    const source: []u8 = (try extractStringFieldAlloc(allocator, raw_json, "_source")) orelse "";
     errdefer if (source.len > 0) allocator.free(source);
     const source_tag = deriveSourceTag(group, source);
     return .{
