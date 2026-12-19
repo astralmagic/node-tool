@@ -2638,33 +2638,56 @@ const ReuseIndex = struct {
         return null;
     }
 
+    const FuzzyTier = enum {
+        secondary,
+        name_server,
+        name_only,
+    };
+
+    fn resolveFuzzyTier(self: *const ReuseIndex, allocator: std.mem.Allocator, hints: ImportHints, claimed_ids: *const std.StringHashMap(void), tier: FuzzyTier) !?usize {
+        switch (tier) {
+            .secondary => {
+                if (hints.profile_id.len > 0) {
+                    if (hints.identity_secondary) |secondary| {
+                        const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ hints.profile_id, secondary });
+                        defer allocator.free(k);
+                        if (self.uniqueUnclaimed(&self.by_profile_secondary, k, claimed_ids)) |i| return i;
+                    }
+                }
+                if (hints.source_scope) |scope| {
+                    if (hints.identity_secondary) |secondary| {
+                        const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ scope, secondary });
+                        defer allocator.free(k);
+                        if (self.uniqueUnclaimed(&self.by_scope_secondary, k, claimed_ids)) |i| return i;
+                    }
+                }
+            },
+            .name_server => {
+                if (hints.source_scope) |scope| {
+                    if (hints.name.len > 0 and hints.server.len > 0) {
+                        const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}\x1f{s}\x1f{s}", .{ scope, hints.name, hints.type_id, hints.server });
+                        defer allocator.free(k);
+                        if (self.uniqueUnclaimed(&self.by_scope_name_server, k, claimed_ids)) |i| return i;
+                    }
+                }
+            },
+            .name_only => {
+                if (hints.profile_id.len > 0 and hints.name.len > 0) {
+                    const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ hints.profile_id, hints.name });
+                    defer allocator.free(k);
+                    if (self.uniqueUnclaimed(&self.by_profile_name, k, claimed_ids)) |i| return i;
+                }
+                if (hints.identity_primary) |primary| {
+                    if (self.uniqueUnclaimed(&self.by_primary, primary, claimed_ids)) |i| return i;
+                }
+            },
+        }
+        return null;
+    }
+
     fn resolveFuzzy(self: *const ReuseIndex, allocator: std.mem.Allocator, hints: ImportHints, claimed_ids: *const std.StringHashMap(void)) !?usize {
-        if (hints.profile_id.len > 0) {
-            if (hints.identity_secondary) |secondary| {
-                const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ hints.profile_id, secondary });
-                defer allocator.free(k);
-                if (self.uniqueUnclaimed(&self.by_profile_secondary, k, claimed_ids)) |i| return i;
-            }
-        }
-        if (hints.source_scope) |scope| {
-            if (hints.identity_secondary) |secondary| {
-                const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ scope, secondary });
-                defer allocator.free(k);
-                if (self.uniqueUnclaimed(&self.by_scope_secondary, k, claimed_ids)) |i| return i;
-            }
-            if (hints.name.len > 0 and hints.server.len > 0) {
-                const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}\x1f{s}\x1f{s}", .{ scope, hints.name, hints.type_id, hints.server });
-                defer allocator.free(k);
-                if (self.uniqueUnclaimed(&self.by_scope_name_server, k, claimed_ids)) |i| return i;
-            }
-        }
-        if (hints.profile_id.len > 0 and hints.name.len > 0) {
-            const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ hints.profile_id, hints.name });
-            defer allocator.free(k);
-            if (self.uniqueUnclaimed(&self.by_profile_name, k, claimed_ids)) |i| return i;
-        }
-        if (hints.identity_primary) |primary| {
-            if (self.uniqueUnclaimed(&self.by_primary, primary, claimed_ids)) |i| return i;
+        inline for (.{ FuzzyTier.secondary, FuzzyTier.name_server, FuzzyTier.name_only }) |tier| {
+            if (try self.resolveFuzzyTier(allocator, hints, claimed_ids, tier)) |i| return i;
         }
         return null;
     }
@@ -3258,13 +3281,31 @@ fn importNodeBatch(
                 try putOwnedKeySet(allocator, claimed_ids, reuse_index.nodes[idx].id);
             }
         }
-        // Phase 2: unique fuzzy matching against remaining unclaimed old nodes.
-        if (allow_fuzzy_match) {
-            for (hints_list, 0..) |hints, i| {
-                if (matched_old[i] != null) continue;
-                if (try reuse_index.resolveFuzzy(allocator, hints, claimed_ids)) |idx| {
-                    matched_old[i] = idx;
-                    try putOwnedKeySet(allocator, claimed_ids, reuse_index.nodes[idx].id);
+        // Phase 2: stratified batch-wide 1-to-1 fuzzy matching (secondary -> name+server -> name-only)
+        // so weaker name-only matches can never preempt stronger server/config matches regardless of input order.
+        if (allow_fuzzy_match and reuse_index.nodes.len > 0) {
+            const proposed = try allocator.alloc(?usize, docs.len);
+            defer allocator.free(proposed);
+            const hit_counts = try allocator.alloc(usize, reuse_index.nodes.len);
+            defer allocator.free(hit_counts);
+
+            inline for (.{ ReuseIndex.FuzzyTier.secondary, ReuseIndex.FuzzyTier.name_server, ReuseIndex.FuzzyTier.name_only }) |tier| {
+                @memset(proposed, null);
+                @memset(hit_counts, 0);
+                for (hints_list, 0..) |hints, i| {
+                    if (matched_old[i] != null) continue;
+                    if (try reuse_index.resolveFuzzyTier(allocator, hints, claimed_ids, tier)) |idx| {
+                        proposed[i] = idx;
+                        hit_counts[idx] += 1;
+                    }
+                }
+                for (proposed, 0..) |maybe_idx, i| {
+                    if (maybe_idx) |idx| {
+                        if (hit_counts[idx] == 1) {
+                            matched_old[i] = idx;
+                            try putOwnedKeySet(allocator, claimed_ids, reuse_index.nodes[idx].id);
+                        }
+                    }
                 }
             }
         }
@@ -7937,4 +7978,60 @@ test "two-phase batch match preserves id and current selection when editing one 
     try std.testing.expectEqualStrings("8443", state.nodes[1].port);
     try std.testing.expectEqual(@as(u64, 2), state.nodes[1].rev);
     try std.testing.expectEqualStrings("2", state.current_id);
+}
+
+test "stratified batch match keeps original server on existing id regardless of same-name addition order" {
+    const alloc = std.testing.allocator;
+    const raw_1 =
+        "{\"name\":\"Node-1\",\"type\":\"5\",\"server\":\"s1.example.com\",\"port\":\"443\",\"password\":\"p1\",\"group\":\"SubA_1111\",\"_source\":\"subscribe\",\"_profile_id\":\"1\"}";
+    const raw_2 =
+        "{\"name\":\"HK-01\",\"type\":\"5\",\"server\":\"hk1.example.com\",\"port\":\"443\",\"password\":\"p2\",\"group\":\"SubA_1111\",\"_source\":\"subscribe\",\"_profile_id\":\"1\"}";
+    const norm_1 = try normalizeNodeJsonForWriteAlloc(alloc, raw_1, "1", "subscribe", null);
+    defer alloc.free(norm_1);
+    const norm_2 = try normalizeNodeJsonForWriteAlloc(alloc, raw_2, "2", "subscribe", null);
+    defer alloc.free(norm_2);
+
+    const old_nodes = try alloc.alloc(NodeRecord, 2);
+    defer freeNodeSlice(alloc, old_nodes);
+    old_nodes[0] = try parseNodeRecordFromRawJson(alloc, norm_1);
+    old_nodes[1] = try parseNodeRecordFromRawJson(alloc, norm_2);
+
+    const raw_2_edit =
+        "{\"name\":\"HK-01\",\"type\":\"5\",\"server\":\"hk1.example.com\",\"port\":\"444\",\"password\":\"p2\",\"group\":\"SubA_1111\",\"_source\":\"subscribe\",\"_profile_id\":\"1\"}";
+    const raw_new_same_name =
+        "{\"name\":\"HK-01\",\"type\":\"5\",\"server\":\"sg3.example.com\",\"port\":\"443\",\"password\":\"p3\",\"group\":\"SubA_1111\",\"_source\":\"subscribe\",\"_profile_id\":\"1\"}";
+
+    const orders = [_][3][]const u8{
+        .{ raw_1, raw_2_edit, raw_new_same_name },
+        .{ raw_1, raw_new_same_name, raw_2_edit },
+    };
+    for (orders) |docs| {
+        var state = SchemaState{
+            .nodes = try alloc.alloc(NodeRecord, 0),
+            .current_id = try alloc.dupe(u8, "2"),
+            .current_identity = try alloc.dupe(u8, old_nodes[1].identity),
+            .failover_id = try alloc.dupe(u8, ""),
+            .failover_identity = try alloc.dupe(u8, ""),
+            .next_id = 3,
+        };
+        defer state.deinit(alloc);
+
+        var reuse_index = try ReuseIndex.init(alloc, old_nodes);
+        defer reuse_index.deinit();
+        var claimed = std.StringHashMap(void).init(alloc);
+        defer freeKeySet(alloc, &claimed);
+        var reserved = std.StringHashMap(void).init(alloc);
+        defer freeKeySet(alloc, &reserved);
+
+        const query = QueryOptions{ .reuse_ids = true };
+        _ = try importNodeBatch(alloc, &state, docs[0..], query, "tail", &reuse_index, &claimed, &reserved, true);
+        try reconcileReferenceState(alloc, &state);
+
+        try std.testing.expectEqualStrings("2", state.current_id);
+        const idx2 = findNodeIndexById(state.nodes, "2") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("hk1.example.com", state.nodes[idx2].server);
+        try std.testing.expectEqualStrings("444", state.nodes[idx2].port);
+        const idx3 = findNodeIndexById(state.nodes, "3") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("sg3.example.com", state.nodes[idx3].server);
+    }
 }
