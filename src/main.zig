@@ -1343,16 +1343,37 @@ fn runJson2Node(allocator: std.mem.Allocator, state: *SchemaState, query: QueryO
     const docs = try parseInputJsonDocumentsAlloc(allocator, input_bytes);
     defer freeStringSlice(allocator, docs);
 
+    var reuse_index = try ReuseIndex.init(allocator, old_nodes);
+    defer reuse_index.deinit();
+    var claimed_ids = std.StringHashMap(void).init(allocator);
+    defer freeKeySet(allocator, &claimed_ids);
+    var reserved_ids = std.StringHashMap(void).init(allocator);
+    defer freeKeySet(allocator, &reserved_ids);
+
     var added: usize = 0;
     var updated: usize = 0;
     var skipped: usize = 0;
     if (mode == .replace) {
         freeNodeSlice(allocator, state.nodes);
         state.nodes = try allocator.alloc(NodeRecord, 0);
+    } else {
+        for (old_nodes) |node| {
+            try putOwnedKeySet(allocator, &reserved_ids, node.id);
+        }
     }
 
     for (docs) |raw_doc| {
-        const result = try importNodeDocument(allocator, state, raw_doc, query, "tail", if (mode == .replace) old_nodes else null);
+        const result = try importNodeDocument(
+            allocator,
+            state,
+            raw_doc,
+            query,
+            "tail",
+            &reuse_index,
+            &claimed_ids,
+            &reserved_ids,
+            mode == .replace,
+        );
         switch (result) {
             .added => added += 1,
             .updated => updated += 1,
@@ -1436,9 +1457,31 @@ fn runSyncSource(allocator: std.mem.Allocator, state: *SchemaState, query: Query
     };
     defer source_state.deinit(allocator);
 
+    var reuse_index = try ReuseIndex.init(allocator, old_source_nodes.items);
+    defer reuse_index.deinit();
+    var claimed_ids = std.StringHashMap(void).init(allocator);
+    defer freeKeySet(allocator, &claimed_ids);
+    var reserved_ids = std.StringHashMap(void).init(allocator);
+    defer freeKeySet(allocator, &reserved_ids);
+    for (old_nodes) |node| {
+        if (!std.mem.eql(u8, node.source_tag, target_tag)) {
+            try putOwnedKeySet(allocator, &reserved_ids, node.id);
+        }
+    }
+
     var skipped: usize = 0;
     for (docs) |raw_doc| {
-        const result = try importNodeDocument(allocator, &source_state, raw_doc, query, "tail", old_source_nodes.items);
+        const result = try importNodeDocument(
+            allocator,
+            &source_state,
+            raw_doc,
+            query,
+            "tail",
+            &reuse_index,
+            &claimed_ids,
+            &reserved_ids,
+            true,
+        );
         if (result == .skipped) skipped += 1;
     }
     if (query.normalized_output) |normalized_output| {
@@ -1499,11 +1542,31 @@ fn runAddNode(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOpt
     const old_nodes = try cloneNodeSlice(allocator, state.nodes);
     defer freeNodeSlice(allocator, old_nodes);
 
+    var reuse_index = try ReuseIndex.init(allocator, old_nodes);
+    defer reuse_index.deinit();
+    var claimed_ids = std.StringHashMap(void).init(allocator);
+    defer freeKeySet(allocator, &claimed_ids);
+    var reserved_ids = std.StringHashMap(void).init(allocator);
+    defer freeKeySet(allocator, &reserved_ids);
+    for (old_nodes) |node| {
+        try putOwnedKeySet(allocator, &reserved_ids, node.id);
+    }
+
     const position = query.position orelse "tail";
     var skipped: usize = 0;
     var added: usize = 0;
     var updated: usize = 0;
-    const result = try importNodeDocument(allocator, state, docs[0], query, position, null);
+    const result = try importNodeDocument(
+        allocator,
+        state,
+        docs[0],
+        query,
+        position,
+        &reuse_index,
+        &claimed_ids,
+        &reserved_ids,
+        false,
+    );
     switch (result) {
         .added => added += 1,
         .updated => updated += 1,
@@ -1631,13 +1694,34 @@ fn runPlan(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOption
     var updated: usize = 0;
     var removed: usize = 0;
 
+    var reuse_index = try ReuseIndex.init(allocator, old_nodes);
+    defer reuse_index.deinit();
+    var claimed_ids = std.StringHashMap(void).init(allocator);
+    defer freeKeySet(allocator, &claimed_ids);
+    var reserved_ids = std.StringHashMap(void).init(allocator);
+    defer freeKeySet(allocator, &reserved_ids);
+
     if (mode == .replace) {
         removed = draft.nodes.len;
         freeNodeSlice(allocator, draft.nodes);
         draft.nodes = try allocator.alloc(NodeRecord, 0);
+    } else {
+        for (old_nodes) |node| {
+            try putOwnedKeySet(allocator, &reserved_ids, node.id);
+        }
     }
     for (docs) |raw_doc| {
-        const result = try importNodeDocument(allocator, &draft, raw_doc, query, "tail", if (mode == .replace) old_nodes else null);
+        const result = try importNodeDocument(
+            allocator,
+            &draft,
+            raw_doc,
+            query,
+            "tail",
+            &reuse_index,
+            &claimed_ids,
+            &reserved_ids,
+            mode == .replace,
+        );
         switch (result) {
             .added => added += 1,
             .updated => updated += 1,
@@ -2405,97 +2489,159 @@ fn findUniqueNodeIndexByProfileName(nodes: []const NodeRecord, profile_id: []con
     return found;
 }
 
-fn isIdUsedInNodes(nodes: []const NodeRecord, id: []const u8) bool {
-    return findNodeIndexById(nodes, id) != null;
-}
-
-fn findUniqueUnusedNodeIndexByPrimary(nodes: []const NodeRecord, occupied: []const NodeRecord, primary: []const u8) ?usize {
-    if (primary.len == 0) return null;
-    var found: ?usize = null;
-    for (nodes, 0..) |node, idx| {
-        if (isIdUsedInNodes(occupied, node.id)) continue;
-        if (!std.mem.eql(u8, node.identity_primary, primary)) continue;
-        if (found != null) return null;
-        found = idx;
+fn freeKeySet(allocator: std.mem.Allocator, set: *std.StringHashMap(void)) void {
+    var it = set.keyIterator();
+    while (it.next()) |key_ptr| {
+        allocator.free(key_ptr.*);
     }
-    return found;
+    set.deinit();
 }
 
-fn findUniqueUnusedNodeIndexByScopeSecondary(nodes: []const NodeRecord, occupied: []const NodeRecord, source_scope: []const u8, secondary: []const u8) ?usize {
-    if (source_scope.len == 0 or secondary.len == 0) return null;
-    var found: ?usize = null;
-    for (nodes, 0..) |node, idx| {
-        if (isIdUsedInNodes(occupied, node.id)) continue;
-        if (!std.mem.eql(u8, node.source_scope, source_scope)) continue;
-        if (!std.mem.eql(u8, node.identity_secondary, secondary)) continue;
-        if (found != null) return null;
-        found = idx;
-    }
-    return found;
+fn putOwnedKeySet(allocator: std.mem.Allocator, set: *std.StringHashMap(void), key: []const u8) !void {
+    if (key.len == 0 or set.contains(key)) return;
+    const owned = try allocator.dupe(u8, key);
+    errdefer allocator.free(owned);
+    try set.put(owned, {});
 }
 
-fn findUniqueUnusedNodeIndexByProfileSecondary(nodes: []const NodeRecord, occupied: []const NodeRecord, profile_id: []const u8, secondary: []const u8) ?usize {
-    if (profile_id.len == 0 or secondary.len == 0) return null;
-    var found: ?usize = null;
-    for (nodes, 0..) |node, idx| {
-        if (isIdUsedInNodes(occupied, node.id)) continue;
-        if (!std.mem.eql(u8, node.profile_id, profile_id)) continue;
-        if (!std.mem.eql(u8, node.identity_secondary, secondary)) continue;
-        if (found != null) return null;
-        found = idx;
-    }
-    return found;
-}
+const ReuseIndex = struct {
+    allocator: std.mem.Allocator,
+    nodes: []const NodeRecord,
+    owned_keys: std.ArrayList([]u8),
+    by_id: std.StringHashMap(usize),
+    by_identity: std.StringHashMap(std.ArrayListUnmanaged(usize)),
+    by_profile_name: std.StringHashMap(std.ArrayListUnmanaged(usize)),
+    by_profile_secondary: std.StringHashMap(std.ArrayListUnmanaged(usize)),
+    by_primary: std.StringHashMap(std.ArrayListUnmanaged(usize)),
+    by_scope_secondary: std.StringHashMap(std.ArrayListUnmanaged(usize)),
 
-fn findUniqueUnusedNodeIndexByProfileName(nodes: []const NodeRecord, occupied: []const NodeRecord, profile_id: []const u8, name: []const u8) ?usize {
-    if (profile_id.len == 0 or name.len == 0) return null;
-    var found: ?usize = null;
-    for (nodes, 0..) |node, idx| {
-        if (isIdUsedInNodes(occupied, node.id)) continue;
-        if (!std.mem.eql(u8, node.profile_id, profile_id)) continue;
-        if (!std.mem.eql(u8, node.name, name)) continue;
-        if (found != null) return null;
-        found = idx;
-    }
-    return found;
-}
+    fn init(allocator: std.mem.Allocator, nodes: []const NodeRecord) !ReuseIndex {
+        var idx = ReuseIndex{
+            .allocator = allocator,
+            .nodes = nodes,
+            .owned_keys = std.ArrayList([]u8){},
+            .by_id = std.StringHashMap(usize).init(allocator),
+            .by_identity = std.StringHashMap(std.ArrayListUnmanaged(usize)).init(allocator),
+            .by_profile_name = std.StringHashMap(std.ArrayListUnmanaged(usize)).init(allocator),
+            .by_profile_secondary = std.StringHashMap(std.ArrayListUnmanaged(usize)).init(allocator),
+            .by_primary = std.StringHashMap(std.ArrayListUnmanaged(usize)).init(allocator),
+            .by_scope_secondary = std.StringHashMap(std.ArrayListUnmanaged(usize)).init(allocator),
+        };
+        errdefer idx.deinit();
 
-fn findFirstUnusedNodeIndexByIdentity(nodes: []const NodeRecord, occupied: []const NodeRecord, identity: []const u8) ?usize {
-    if (identity.len == 0) return null;
-    for (nodes, 0..) |node, idx| {
-        if (isIdUsedInNodes(occupied, node.id)) continue;
-        if (std.mem.eql(u8, node.identity, identity)) return idx;
-    }
-    return null;
-}
-
-fn resolveReusableNodeIndex(nodes: []const NodeRecord, hints: ImportHints, occupied: []const NodeRecord) ?usize {
-    if (hints.preferred_id) |value| {
-        if (value.len > 0 and !isIdUsedInNodes(occupied, value)) {
-            if (findNodeIndexById(nodes, value)) |idx| return idx;
+        for (nodes, 0..) |node, i| {
+            if (node.id.len > 0 and !idx.by_id.contains(node.id)) {
+                try idx.by_id.put(node.id, i);
+            }
+            if (node.identity.len > 0) {
+                try idx.appendBucket(&idx.by_identity, node.identity, i);
+            }
+            if (node.profile_id.len > 0 and node.name.len > 0) {
+                const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ node.profile_id, node.name });
+                try idx.owned_keys.append(allocator, k);
+                try idx.appendBucket(&idx.by_profile_name, k, i);
+            }
+            if (node.profile_id.len > 0 and node.identity_secondary.len > 0) {
+                const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ node.profile_id, node.identity_secondary });
+                try idx.owned_keys.append(allocator, k);
+                try idx.appendBucket(&idx.by_profile_secondary, k, i);
+            }
+            if (node.identity_primary.len > 0) {
+                try idx.appendBucket(&idx.by_primary, node.identity_primary, i);
+            }
+            if (node.source_scope.len > 0 and node.identity_secondary.len > 0) {
+                const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ node.source_scope, node.identity_secondary });
+                try idx.owned_keys.append(allocator, k);
+                try idx.appendBucket(&idx.by_scope_secondary, k, i);
+            }
         }
+        return idx;
     }
-    if (hints.identity) |value| {
-        if (findFirstUnusedNodeIndexByIdentity(nodes, occupied, value)) |idx| return idx;
-    }
-    if (hints.profile_id.len > 0) {
-        if (hints.name.len > 0) {
-            if (findUniqueUnusedNodeIndexByProfileName(nodes, occupied, hints.profile_id, hints.name)) |idx| return idx;
+
+    fn appendBucket(self: *ReuseIndex, map: *std.StringHashMap(std.ArrayListUnmanaged(usize)), key: []const u8, index: usize) !void {
+        const gop = try map.getOrPut(key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{};
         }
-        if (hints.identity_secondary) |secondary| {
-            if (findUniqueUnusedNodeIndexByProfileSecondary(nodes, occupied, hints.profile_id, secondary)) |idx| return idx;
+        try gop.value_ptr.append(self.allocator, index);
+    }
+
+    fn deinitBucketMap(allocator: std.mem.Allocator, map: *std.StringHashMap(std.ArrayListUnmanaged(usize))) void {
+        var it = map.valueIterator();
+        while (it.next()) |list| {
+            list.deinit(allocator);
         }
+        map.deinit();
     }
-    if (hints.identity_primary) |primary| {
-        if (findUniqueUnusedNodeIndexByPrimary(nodes, occupied, primary)) |idx| return idx;
+
+    fn deinit(self: *ReuseIndex) void {
+        deinitBucketMap(self.allocator, &self.by_identity);
+        deinitBucketMap(self.allocator, &self.by_profile_name);
+        deinitBucketMap(self.allocator, &self.by_profile_secondary);
+        deinitBucketMap(self.allocator, &self.by_primary);
+        deinitBucketMap(self.allocator, &self.by_scope_secondary);
+        self.by_id.deinit();
+        for (self.owned_keys.items) |k| self.allocator.free(k);
+        self.owned_keys.deinit(self.allocator);
     }
-    if (hints.source_scope) |scope| {
-        if (hints.identity_secondary) |secondary| {
-            if (findUniqueUnusedNodeIndexByScopeSecondary(nodes, occupied, scope, secondary)) |idx| return idx;
+
+    fn firstUnclaimed(self: *const ReuseIndex, map: *const std.StringHashMap(std.ArrayListUnmanaged(usize)), key: []const u8, claimed_ids: *const std.StringHashMap(void)) ?usize {
+        if (key.len == 0) return null;
+        const list = map.get(key) orelse return null;
+        for (list.items) |i| {
+            if (!claimed_ids.contains(self.nodes[i].id)) return i;
         }
+        return null;
     }
-    return null;
-}
+
+    fn uniqueUnclaimed(self: *const ReuseIndex, map: *const std.StringHashMap(std.ArrayListUnmanaged(usize)), key: []const u8, claimed_ids: *const std.StringHashMap(void)) ?usize {
+        if (key.len == 0) return null;
+        const list = map.get(key) orelse return null;
+        var found: ?usize = null;
+        for (list.items) |i| {
+            if (claimed_ids.contains(self.nodes[i].id)) continue;
+            if (found != null) return null;
+            found = i;
+        }
+        return found;
+    }
+
+    fn resolve(self: *const ReuseIndex, allocator: std.mem.Allocator, hints: ImportHints, claimed_ids: *const std.StringHashMap(void), allow_fuzzy_match: bool) !?usize {
+        if (hints.preferred_id) |value| {
+            if (value.len > 0 and !claimed_ids.contains(value)) {
+                if (self.by_id.get(value)) |i| return i;
+            }
+        }
+        if (hints.identity) |value| {
+            if (self.firstUnclaimed(&self.by_identity, value, claimed_ids)) |i| return i;
+        }
+        if (!allow_fuzzy_match) return null;
+
+        if (hints.profile_id.len > 0) {
+            if (hints.name.len > 0) {
+                const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ hints.profile_id, hints.name });
+                defer allocator.free(k);
+                if (self.uniqueUnclaimed(&self.by_profile_name, k, claimed_ids)) |i| return i;
+            }
+            if (hints.identity_secondary) |secondary| {
+                const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ hints.profile_id, secondary });
+                defer allocator.free(k);
+                if (self.uniqueUnclaimed(&self.by_profile_secondary, k, claimed_ids)) |i| return i;
+            }
+        }
+        if (hints.identity_primary) |primary| {
+            if (self.uniqueUnclaimed(&self.by_primary, primary, claimed_ids)) |i| return i;
+        }
+        if (hints.source_scope) |scope| {
+            if (hints.identity_secondary) |secondary| {
+                const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ scope, secondary });
+                defer allocator.free(k);
+                if (self.uniqueUnclaimed(&self.by_scope_secondary, k, claimed_ids)) |i| return i;
+            }
+        }
+        return null;
+    }
+};
 
 fn readStreamCompatAlloc(allocator: std.mem.Allocator, file: std.fs.File, max_bytes: usize) ![]u8 {
     var list = std.ArrayList(u8){};
@@ -2522,6 +2668,14 @@ fn readInputCompatAlloc(allocator: std.mem.Allocator, input_path: ?[]const u8, u
 }
 
 fn writeSchema2State(allocator: std.mem.Allocator, socket_path: []const u8, old_nodes: []const NodeRecord, state: *SchemaState) !void {
+    // Defense-in-depth: validate global ID uniqueness across all nodes before touching skipd.
+    var seen_ids = std.StringHashMap(void).init(allocator);
+    defer seen_ids.deinit();
+    for (state.nodes) |node| {
+        if (node.id.len == 0 or seen_ids.contains(node.id)) return error.NodeIdConflict;
+        try seen_ids.put(node.id, {});
+    }
+
     var client = try SkipdClient.connect(socket_path);
     defer client.deinit();
 
@@ -3022,31 +3176,39 @@ fn isIpLiteral(host: []const u8) bool {
     return true;
 }
 
-fn importNodeDocument(allocator: std.mem.Allocator, state: *SchemaState, raw_doc: []const u8, query: QueryOptions, position: []const u8, reuse_pool: ?[]const NodeRecord) !ImportResult {
+fn importNodeDocument(
+    allocator: std.mem.Allocator,
+    state: *SchemaState,
+    raw_doc: []const u8,
+    query: QueryOptions,
+    position: []const u8,
+    reuse_index: *const ReuseIndex,
+    claimed_ids: *std.StringHashMap(void),
+    reserved_ids: *std.StringHashMap(void),
+    allow_fuzzy_match: bool,
+) !ImportResult {
     var hints = try extractDerivedImportHints(allocator, raw_doc, query.source);
     defer hints.deinit(allocator);
 
     var existing_idx: ?usize = null;
     var assigned_id: []u8 = undefined;
-    const match_nodes = reuse_pool orelse state.nodes;
-    const occupied_nodes: []const NodeRecord = if (reuse_pool != null) state.nodes else &.{};
 
     if (query.reuse_ids) {
-        existing_idx = resolveReusableNodeIndex(match_nodes, hints, occupied_nodes);
+        existing_idx = try reuse_index.resolve(allocator, hints, claimed_ids, allow_fuzzy_match);
     }
 
     if (existing_idx) |idx| {
-        assigned_id = try allocator.dupe(u8, match_nodes[idx].id);
-    } else if (query.reuse_ids and hints.preferred_id != null and hints.preferred_id.?.len > 0 and findNodeIndexById(match_nodes, hints.preferred_id.?) == null and findNodeIndexById(state.nodes, hints.preferred_id.?) == null) {
+        assigned_id = try allocator.dupe(u8, reuse_index.nodes[idx].id);
+    } else if (query.reuse_ids and hints.preferred_id != null and hints.preferred_id.?.len > 0 and reuse_index.by_id.get(hints.preferred_id.?) == null and !claimed_ids.contains(hints.preferred_id.?) and !reserved_ids.contains(hints.preferred_id.?)) {
         assigned_id = try allocator.dupe(u8, hints.preferred_id.?);
     } else if (!query.reuse_ids and hints.preferred_id != null and hints.preferred_id.?.len > 0) {
-        if (findNodeIndexById(state.nodes, hints.preferred_id.?) != null) return error.NodeIdConflict;
+        if (claimed_ids.contains(hints.preferred_id.?) or reserved_ids.contains(hints.preferred_id.?) or findNodeIndexById(state.nodes, hints.preferred_id.?) != null) return error.NodeIdConflict;
         assigned_id = try allocator.dupe(u8, hints.preferred_id.?);
     } else {
         while (true) {
             var id_buf: [32]u8 = undefined;
             const candidate = try std.fmt.bufPrint(&id_buf, "{d}", .{state.next_id});
-            if (findNodeIndexById(state.nodes, candidate) == null) break;
+            if (!claimed_ids.contains(candidate) and !reserved_ids.contains(candidate) and findNodeIndexById(state.nodes, candidate) == null) break;
             state.next_id += 1;
         }
         assigned_id = try std.fmt.allocPrint(allocator, "{d}", .{state.next_id});
@@ -3055,19 +3217,23 @@ fn importNodeDocument(allocator: std.mem.Allocator, state: *SchemaState, raw_doc
     defer allocator.free(assigned_id);
 
     const existing_state_idx = findNodeIndexById(state.nodes, assigned_id);
-    const existing_node = if (existing_state_idx) |idx| &state.nodes[idx] else if (existing_idx) |idx| &match_nodes[idx] else null;
+    const existing_node = if (existing_state_idx) |idx| &state.nodes[idx] else if (existing_idx) |idx| &reuse_index.nodes[idx] else null;
     const normalized = try normalizeNodeJsonForWriteAlloc(allocator, raw_doc, assigned_id, query.source, existing_node);
     defer allocator.free(normalized);
     var new_record = try parseNodeRecordFromRawJson(allocator, normalized);
 
     if (existing_state_idx) |idx| {
+        try putOwnedKeySet(allocator, claimed_ids, assigned_id);
+        try putOwnedKeySet(allocator, reserved_ids, assigned_id);
         if (std.mem.eql(u8, state.nodes[idx].raw_json, new_record.raw_json)) {
             new_record.deinit(allocator);
             return .skipped;
         }
     } else {
         if (findNodeIndexByIdentity(state.nodes, new_record.identity)) |identity_idx| {
-            if (query.reuse_ids and !std.mem.eql(u8, state.nodes[identity_idx].raw_json, new_record.raw_json)) {
+            if (query.reuse_ids and !claimed_ids.contains(state.nodes[identity_idx].id) and !std.mem.eql(u8, state.nodes[identity_idx].raw_json, new_record.raw_json)) {
+                try putOwnedKeySet(allocator, claimed_ids, state.nodes[identity_idx].id);
+                try putOwnedKeySet(allocator, reserved_ids, state.nodes[identity_idx].id);
                 state.nodes[identity_idx].deinit(allocator);
                 state.nodes[identity_idx] = new_record;
                 return .updated;
@@ -3080,6 +3246,9 @@ fn importNodeDocument(allocator: std.mem.Allocator, state: *SchemaState, raw_doc
             return .skipped;
         }
     }
+
+    try putOwnedKeySet(allocator, claimed_ids, assigned_id);
+    try putOwnedKeySet(allocator, reserved_ids, assigned_id);
 
     if (existing_state_idx) |idx| {
         state.nodes[idx].deinit(allocator);
@@ -7547,14 +7716,28 @@ test "derived hints keep multi-subscription same-name nodes isolated and avoid o
     defer rec_b.deinit(alloc);
     const pool = [_]NodeRecord{ rec_a, rec_b };
 
+    var pool_index = try ReuseIndex.init(alloc, &pool);
+    defer pool_index.deinit();
+    var claimed = std.StringHashMap(void).init(alloc);
+    defer freeKeySet(alloc, &claimed);
+
     var hints_a = try extractDerivedImportHints(alloc, raw_a, "subscribe");
     defer hints_a.deinit(alloc);
     var hints_b = try extractDerivedImportHints(alloc, raw_b, "subscribe");
     defer hints_b.deinit(alloc);
 
-    try std.testing.expectEqual(@as(?usize, 0), resolveReusableNodeIndex(&pool, hints_a, &.{}));
-    try std.testing.expectEqual(@as(?usize, 1), resolveReusableNodeIndex(&pool, hints_b, &.{}));
-    // Once id 1 is occupied, a second duplicate in the same batch must not reuse id 1
-    const occupied = [_]NodeRecord{rec_a};
-    try std.testing.expectEqual(@as(?usize, null), resolveReusableNodeIndex(&pool, hints_a, &occupied));
+    try std.testing.expectEqual(@as(?usize, 0), try pool_index.resolve(alloc, hints_a, &claimed, true));
+    try std.testing.expectEqual(@as(?usize, 1), try pool_index.resolve(alloc, hints_b, &claimed, true));
+    // Once id 1 is claimed, a second duplicate in the same batch must not reuse id 1
+    try putOwnedKeySet(alloc, &claimed, rec_a.id);
+    try std.testing.expectEqual(@as(?usize, null), try pool_index.resolve(alloc, hints_a, &claimed, true));
+
+    // In append mode (allow_fuzzy_match=false), same name with different server must NOT overwrite existing node
+    const raw_a_diff_srv =
+        "{\"name\":\"HK-01\",\"type\":\"5\",\"server\":\"a2.example.com\",\"port\":\"443\",\"password\":\"p1\",\"group\":\"SubA\",\"_source\":\"subscribe\",\"_profile_id\":\"1\"}";
+    var hints_a2 = try extractDerivedImportHints(alloc, raw_a_diff_srv, "subscribe");
+    defer hints_a2.deinit(alloc);
+    var empty_claimed = std.StringHashMap(void).init(alloc);
+    defer freeKeySet(alloc, &empty_claimed);
+    try std.testing.expectEqual(@as(?usize, null), try pool_index.resolve(alloc, hints_a2, &empty_claimed, false));
 }
