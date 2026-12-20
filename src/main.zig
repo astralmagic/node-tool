@@ -3150,16 +3150,23 @@ fn wrapUserOutboundJsonAlloc(allocator: std.mem.Allocator, user_json: []const u8
     return try renderCompactJsonAlloc(allocator, outbound_ptr.?.*);
 }
 
+fn allocJsonQuotedAlloc(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    try writeJsonString(out.writer(allocator), value);
+    return try out.toOwnedSlice(allocator);
+}
+
 fn allocJsonStringOrNull(allocator: std.mem.Allocator, value: ?[]const u8) ![]u8 {
     if (value) |inner| {
-        if (inner.len > 0) return try std.fmt.allocPrint(allocator, "\"{s}\"", .{inner});
+        if (inner.len > 0) return try allocJsonQuotedAlloc(allocator, inner);
     }
     return try allocator.dupe(u8, "null");
 }
 
 fn allocJsonStringOrEmpty(allocator: std.mem.Allocator, value: ?[]const u8) ![]u8 {
     if (value) |inner| {
-        if (inner.len > 0) return try std.fmt.allocPrint(allocator, "\"{s}\"", .{inner});
+        if (inner.len > 0) return try allocJsonQuotedAlloc(allocator, inner);
     }
     return try allocator.dupe(u8, "\"\"");
 }
@@ -3293,17 +3300,20 @@ fn allocHy2FinalmaskJson(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]c
         try writer.writeAll("\"quicParams\": {");
         var wrote_quic_param = false;
         if (congestion.len > 0) {
-            try writer.print("\"congestion\": \"{s}\"", .{congestion});
+            try writer.writeAll("\"congestion\": ");
+            try writeJsonString(writer, congestion);
             wrote_quic_param = true;
         }
         if (has_up) {
             if (wrote_quic_param) try writer.writeAll(", ");
-            try writer.print("\"brutalUp\": \"{s}\"", .{up_value});
+            try writer.writeAll("\"brutalUp\": ");
+            try writeJsonString(writer, up_value);
             wrote_quic_param = true;
         }
         if (has_dl) {
             if (wrote_quic_param) try writer.writeAll(", ");
-            try writer.print("\"brutalDown\": \"{s}\"", .{dl_value});
+            try writer.writeAll("\"brutalDown\": ");
+            try writeJsonString(writer, dl_value);
         }
         try writer.writeByte('}');
     }
@@ -5430,21 +5440,29 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
     else
         try allocator.dupe(u8, "\n");
     defer allocator.free(tcp_settings_line);
+    const target_addr_json = try allocJsonQuotedAlloc(allocator, target_addr);
+    defer allocator.free(target_addr_json);
+    const password_json = try allocJsonQuotedAlloc(allocator, password.?);
+    defer allocator.free(password_json);
+    const method_json = try allocJsonQuotedAlloc(allocator, method.?);
+    defer allocator.free(method_json);
+    const network_json = try allocJsonQuotedAlloc(allocator, network);
+    defer allocator.free(network_json);
 
     const out_json = try std.fmt.allocPrint(allocator, "{{\n" ++
         "  \"tag\": \"proxy{s}\",\n" ++
         "  \"protocol\": \"shadowsocks\",\n" ++
         "  \"settings\": {{\n" ++
         "    \"servers\": [{{\n" ++
-        "      \"address\": \"{s}\",\n" ++
+        "      \"address\": {s},\n" ++
         "      \"port\": {s},\n" ++
-        "      \"password\": \"{s}\",\n" ++
-        "      \"method\": \"{s}\",\n" ++
+        "      \"password\": {s},\n" ++
+        "      \"method\": {s},\n" ++
         "      \"uot\": {s}\n" ++
         "    }}]\n" ++
         "  }},\n" ++
         "  \"streamSettings\": {{\n" ++
-        "    \"network\": \"{s}\"{s}" ++
+        "    \"network\": {s}{s}" ++
         "  }},\n" ++
         "  \"sockopt\": {{\n" ++
         "    \"tcpFastOpen\": {s},\n" ++
@@ -5453,12 +5471,12 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         "  }}\n" ++
         "}}\n", .{
         node.id,
-        target_addr,
+        target_addr_json,
         target_port,
-        password.?,
-        method.?,
+        password_json,
+        method_json,
         if (obfs_mode != null) "true" else "false",
-        network,
+        network_json,
         tcp_settings_line,
         if (tcp_fast_open) "true" else "false",
     });
@@ -5744,25 +5762,35 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
     const alterid_value = if (alterid != null and alterid.?.len > 0) alterid.? else "0";
     const mux_enabled = mux_enable != null and std.mem.eql(u8, mux_enable.?, "1");
     const mux_value = if (mux_enabled and mux_concurrency != null and mux_concurrency.?.len > 0) mux_concurrency.? else if (mux_enabled) "8" else "-1";
+    const server_json = try allocJsonQuotedAlloc(allocator, node.server);
+    defer allocator.free(server_json);
+    const uuid_json = try allocJsonQuotedAlloc(allocator, uuid.?);
+    defer allocator.free(uuid_json);
+    const security_json = try allocJsonQuotedAlloc(allocator, user_security);
+    defer allocator.free(security_json);
+    const net_json = try allocJsonQuotedAlloc(allocator, net);
+    defer allocator.free(net_json);
+    const sec_json = try allocJsonQuotedAlloc(allocator, sec);
+    defer allocator.free(sec_json);
 
     const out_json = try std.fmt.allocPrint(
         allocator,
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"vmess\",\n" ++
-            "  \"settings\": {{\"vnext\": [{{\"address\": \"{s}\", \"port\": {s}, \"users\": [{{\"id\": \"{s}\", \"alterId\": {s}, \"security\": \"{s}\"}}]}}]}},\n" ++
-            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"tcpSettings\": {s}, \"kcpSettings\": {s}, \"wsSettings\": {s}, \"httpSettings\": {s}, \"quicSettings\": {s}, \"grpcSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
+            "  \"settings\": {{\"vnext\": [{{\"address\": {s}, \"port\": {s}, \"users\": [{{\"id\": {s}, \"alterId\": {s}, \"security\": {s}}}]}}]}},\n" ++
+            "  \"streamSettings\": {{\"network\": {s}, \"security\": {s}, \"tlsSettings\": {s}, \"tcpSettings\": {s}, \"kcpSettings\": {s}, \"wsSettings\": {s}, \"httpSettings\": {s}, \"quicSettings\": {s}, \"grpcSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
             "  \"mux\": {{\"enabled\": {s}, \"concurrency\": {s}}}\n" ++
             "}}\n",
         .{
             node.id,
-            node.server,
+            server_json,
             node.port,
-            uuid.?,
+            uuid_json,
             alterid_value,
-            user_security,
-            net,
-            sec,
+            security_json,
+            net_json,
+            sec_json,
             tls_json,
             tcp_json,
             kcp_json,
@@ -5910,23 +5938,30 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     else
         try allocator.dupe(u8, "null");
     defer allocator.free(flow_json);
+    const uuid_json = try allocJsonQuotedAlloc(allocator, uuid.?);
+    defer allocator.free(uuid_json);
+    const encryption_json = try allocJsonQuotedAlloc(allocator, encryption_value);
+    defer allocator.free(encryption_json);
+    const vmess_security = if (encryption != null and encryption.?.len > 0 and !std.mem.eql(u8, encryption.?, "none")) encryption.? else "auto";
+    const vmess_security_json = try allocJsonQuotedAlloc(allocator, vmess_security);
+    defer allocator.free(vmess_security_json);
     const user_json = if (std.mem.eql(u8, prot, "vless"))
         try std.fmt.allocPrint(
             allocator,
-            "{{\"id\":\"{s}\",\"encryption\":\"{s}\",\"flow\":{s}}}",
+            "{{\"id\":{s},\"encryption\":{s},\"flow\":{s}}}",
             .{
-                uuid.?,
-                encryption_value,
+                uuid_json,
+                encryption_json,
                 flow_json,
             },
         )
     else
         try std.fmt.allocPrint(
             allocator,
-            "{{\"id\":\"{s}\",\"security\":\"{s}\"}}",
+            "{{\"id\":{s},\"security\":{s}}}",
             .{
-                uuid.?,
-                if (encryption != null and encryption.?.len > 0 and !std.mem.eql(u8, encryption.?, "none")) encryption.? else "auto",
+                uuid_json,
+                vmess_security_json,
             },
         );
     defer allocator.free(user_json);
@@ -5995,10 +6030,12 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
         defer allocator.free(path_json);
         const host_json = try allocJsonStringOrEmpty(allocator, host);
         defer allocator.free(host_json);
-        break :xhttp try std.fmt.allocPrint(allocator, "{{\"path\":{s},\"host\":{s},\"mode\":\"{s}\"}}", .{
+        const mode_json = try allocJsonQuotedAlloc(allocator, if (xhttp_mode) |value| value else "auto");
+        defer allocator.free(mode_json);
+        break :xhttp try std.fmt.allocPrint(allocator, "{{\"path\":{s},\"host\":{s},\"mode\":{s}}}", .{
             path_json,
             host_json,
-            if (xhttp_mode) |value| value else "auto",
+            mode_json,
         });
     } else try allocator.dupe(u8, "null");
     defer allocator.free(xhttp_json);
@@ -6012,24 +6049,32 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     defer allocator.free(httpupgrade_json);
     const tcp_json = try allocator.dupe(u8, "null");
     defer allocator.free(tcp_json);
+    const prot_json = try allocJsonQuotedAlloc(allocator, prot);
+    defer allocator.free(prot_json);
+    const server_json = try allocJsonQuotedAlloc(allocator, node.server);
+    defer allocator.free(server_json);
+    const net_json = try allocJsonQuotedAlloc(allocator, net);
+    defer allocator.free(net_json);
+    const sec_json = try allocJsonQuotedAlloc(allocator, sec);
+    defer allocator.free(sec_json);
 
     const out_json = try std.fmt.allocPrint(
         allocator,
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
-            "  \"protocol\": \"{s}\",\n" ++
-            "  \"settings\": {{\"vnext\": [{{\"address\": \"{s}\", \"port\": {s}, \"users\": [{s}]}}]}},\n" ++
-            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"xtlsSettings\": null, \"realitySettings\": {s}, \"tcpSettings\": {s}, \"kcpSettings\": null, \"wsSettings\": {s}, \"httpSettings\": null, \"quicSettings\": null, \"grpcSettings\": {s}, \"httpupgradeSettings\": {s}, \"xhttpSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
+            "  \"protocol\": {s},\n" ++
+            "  \"settings\": {{\"vnext\": [{{\"address\": {s}, \"port\": {s}, \"users\": [{s}]}}]}},\n" ++
+            "  \"streamSettings\": {{\"network\": {s}, \"security\": {s}, \"tlsSettings\": {s}, \"xtlsSettings\": null, \"realitySettings\": {s}, \"tcpSettings\": {s}, \"kcpSettings\": null, \"wsSettings\": {s}, \"httpSettings\": null, \"quicSettings\": null, \"grpcSettings\": {s}, \"httpupgradeSettings\": {s}, \"xhttpSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
             "  \"mux\": {{\"enabled\": false}}\n" ++
             "}}\n",
         .{
             node.id,
-            prot,
-            node.server,
+            prot_json,
+            server_json,
             node.port,
             user_json,
-            net,
-            sec,
+            net_json,
+            sec_json,
             tls_json,
             reality_json,
             tcp_json,
@@ -6081,25 +6126,37 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
     defer allocator.free(meta_path);
     const tcp_fast_open = !std.mem.eql(u8, runtime_cfg.linux_ver, "26") and tfo != null and std.mem.eql(u8, tfo.?, "1");
     const ws_json = if (is_ws)
-        try std.fmt.allocPrint(allocator, "{{\"path\":\"{s}\",\"host\":\"{s}\"}}", .{ if (obfsuri) |value| value else "", if (obfshost) |value| value else "" })
+        try allocWebSocketSettingsJson(allocator, if (obfsuri) |value| value else "", if (obfshost) |value| value else "")
     else
         try allocator.dupe(u8, "null");
     defer allocator.free(ws_json);
+    const server_json = try allocJsonQuotedAlloc(allocator, node.server);
+    defer allocator.free(server_json);
+    const password_json = try allocJsonQuotedAlloc(allocator, password.?);
+    defer allocator.free(password_json);
+    const network_json = try allocJsonQuotedAlloc(allocator, if (is_ws) "ws" else "tcp");
+    defer allocator.free(network_json);
+    const sni_json = try allocJsonQuotedAlloc(allocator, if (sni) |value| value else "");
+    defer allocator.free(sni_json);
+    const pcs_json = try allocJsonQuotedAlloc(allocator, if (pcs) |value| value else "");
+    defer allocator.free(pcs_json);
+    const vcn_json = try allocJsonQuotedAlloc(allocator, if (vcn) |value| value else "");
+    defer allocator.free(vcn_json);
     const out_json = try std.fmt.allocPrint(
         allocator,
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"trojan\",\n" ++
             "  \"settings\": {{\n" ++
-            "    \"servers\": [{{\"address\": \"{s}\", \"port\": {s}, \"password\": \"{s}\"}}]\n" ++
+            "    \"servers\": [{{\"address\": {s}, \"port\": {s}, \"password\": {s}}}]\n" ++
             "  }},\n" ++
             "  \"streamSettings\": {{\n" ++
-            "    \"network\": \"{s}\",\n" ++
+            "    \"network\": {s},\n" ++
             "    \"security\": \"tls\",\n" ++
             "    \"tlsSettings\": {{\n" ++
-            "      \"serverName\": \"{s}\",\n" ++
-            "      \"pinnedPeerCertSha256\": \"{s}\",\n" ++
-            "      \"verifyPeerCertByName\": \"{s}\"\n" ++
+            "      \"serverName\": {s},\n" ++
+            "      \"pinnedPeerCertSha256\": {s},\n" ++
+            "      \"verifyPeerCertByName\": {s}\n" ++
             "    }},\n" ++
             "    \"wsSettings\": {s},\n" ++
             "    \"sockopt\": {{\"tcpFastOpen\": {s}}}\n" ++
@@ -6107,13 +6164,13 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
             "}}\n",
         .{
             node.id,
-            node.server,
+            server_json,
             node.port,
-            password.?,
-            if (is_ws) "ws" else "tcp",
-            if (sni) |value| value else "",
-            if (pcs) |value| value else "",
-            if (vcn) |value| value else "",
+            password_json,
+            network_json,
+            sni_json,
+            pcs_json,
+            vcn_json,
             ws_json,
             if (tcp_fast_open) "true" else "false",
         },
@@ -6171,28 +6228,38 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
     const hop_interval = parseHy2HopIntervalSeconds(hy2_hop_interval_raw);
     const finalmask_value = try allocHy2FinalmaskJson(allocator, up, dl, cg, hy2_port_value, has_port_range, hop_interval, obfs, obfs_pass);
     defer allocator.free(finalmask_value);
+    const server_json = try allocJsonQuotedAlloc(allocator, node.server);
+    defer allocator.free(server_json);
+    const password_json = try allocJsonQuotedAlloc(allocator, pass.?);
+    defer allocator.free(password_json);
+    const sni_json = try allocJsonQuotedAlloc(allocator, if (sni) |value| value else node.server);
+    defer allocator.free(sni_json);
+    const pcs_json = try allocJsonQuotedAlloc(allocator, if (pcs) |value| value else "");
+    defer allocator.free(pcs_json);
+    const vcn_json = try allocJsonQuotedAlloc(allocator, if (vcn) |value| value else "");
+    defer allocator.free(vcn_json);
     const out_json = try std.fmt.allocPrint(
         allocator,
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"hysteria\",\n" ++
-            "  \"settings\": {{\"version\": 2, \"address\": \"{s}\", \"port\": {s}}},\n" ++
+            "  \"settings\": {{\"version\": 2, \"address\": {s}, \"port\": {s}}},\n" ++
             "  \"streamSettings\": {{\n" ++
             "    \"network\": \"hysteria\",\n" ++
-            "    \"hysteriaSettings\": {{\"version\": 2, \"auth\": \"{s}\"}},\n" ++
+            "    \"hysteriaSettings\": {{\"version\": 2, \"auth\": {s}}},\n" ++
             "    \"security\": \"tls\",\n" ++
-            "    \"tlsSettings\": {{\"serverName\": \"{s}\", \"pinnedPeerCertSha256\": \"{s}\", \"verifyPeerCertByName\": \"{s}\", \"alpn\": [\"h3\"]}},\n" ++
+            "    \"tlsSettings\": {{\"serverName\": {s}, \"pinnedPeerCertSha256\": {s}, \"verifyPeerCertByName\": {s}, \"alpn\": [\"h3\"]}},\n" ++
             "    \"sockopt\": {{\"tcpFastOpen\": {s}}}{s}\n" ++
             "  }}\n" ++
             "}}\n",
         .{
             node.id,
-            node.server,
+            server_json,
             settings_port_literal,
-            pass.?,
-            if (sni) |value| value else node.server,
-            if (pcs) |value| value else "",
-            if (vcn) |value| value else "",
+            password_json,
+            sni_json,
+            pcs_json,
+            vcn_json,
             if (tcp_fast_open) "true" else "false",
             finalmask_value,
         },
@@ -8193,4 +8260,83 @@ test "Hysteria2 port normalization and finalmask keeps salamander before udphop"
     try std.testing.expect(std.mem.indexOf(u8, fm, "\"remotePorts\": \"58888-59388\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, fm, "\"interval\": 12") != null);
     try std.testing.expect(std.mem.indexOf(u8, fm, "\"udpHop\"") == null);
+}
+
+test "native webtest outbounds JSON-serialize quoted credential bytes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("nodes");
+    try tmp.dir.makePath("meta");
+    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(root);
+    const node_dir = try std.fs.path.join(alloc, &.{ root, "nodes" });
+    defer alloc.free(node_dir);
+    const meta_dir = try std.fs.path.join(alloc, &.{ root, "meta" });
+    defer alloc.free(meta_dir);
+
+    var runtime_cfg = WebtestRuntimeConfig{
+        .linux_ver = try alloc.dupe(u8, "41"),
+        .tfo = try alloc.dupe(u8, "0"),
+        .resolv_mode = try alloc.dupe(u8, "1"),
+        .resolver = try alloc.dupe(u8, "-1"),
+    };
+    defer runtime_cfg.deinit(alloc);
+
+    // Trojan: password contains a double quote and a backslash.
+    const trojan_raw =
+        "{\"_id\":\"1\",\"_rev\":1,\"type\":\"5\",\"name\":\"t\",\"server\":\"t.example\",\"port\":\"443\"," ++
+        "\"trojan_uuid\":\"a\\\"b\\\\c\",\"trojan_sni\":\"s\\\"ni\"}";
+    var trojan = try parseNodeRecordFromRawJson(alloc, trojan_raw);
+    defer trojan.deinit(alloc);
+    try std.testing.expect(try buildWebtestTrojanNative(alloc, trojan, node_dir, meta_dir, runtime_cfg));
+    const trojan_path = try std.fs.path.join(alloc, &.{ node_dir, "1_outbounds.json" });
+    defer alloc.free(trojan_path);
+    const trojan_bytes = try std.fs.cwd().readFileAlloc(alloc, trojan_path, 1 << 20);
+    defer alloc.free(trojan_bytes);
+    var trojan_json = try std.json.parseFromSlice(std.json.Value, alloc, trojan_bytes, .{});
+    defer trojan_json.deinit();
+    const trojan_server = trojan_json.value.object.get("settings").?.object.get("servers").?.array.items[0].object;
+    try std.testing.expectEqualStrings("a\"b\\c", trojan_server.get("password").?.string);
+    try std.testing.expectEqualStrings(
+        "s\"ni",
+        trojan_json.value.object.get("streamSettings").?.object.get("tlsSettings").?.object.get("serverName").?.string,
+    );
+
+    // Hysteria2: auth and salamander password contain JSON-sensitive bytes.
+    const hy2_raw =
+        "{\"_id\":\"2\",\"_rev\":1,\"type\":\"8\",\"name\":\"h\",\"hy2_server\":\"h.example\",\"hy2_port\":\"443\"," ++
+        "\"hy2_pass\":\"au\\\"th\\\\x\",\"hy2_obfs\":\"1\",\"hy2_obfs_pass\":\"o\\\"b\\\\f\",\"hy2_sni\":\"h\\\"sni\"}";
+    var hy2 = try parseNodeRecordFromRawJson(alloc, hy2_raw);
+    defer hy2.deinit(alloc);
+    try std.testing.expect(try buildWebtestHy2Native(alloc, hy2, node_dir, meta_dir, runtime_cfg));
+    const hy2_path = try std.fs.path.join(alloc, &.{ node_dir, "2_outbounds.json" });
+    defer alloc.free(hy2_path);
+    const hy2_bytes = try std.fs.cwd().readFileAlloc(alloc, hy2_path, 1 << 20);
+    defer alloc.free(hy2_bytes);
+    var hy2_json = try std.json.parseFromSlice(std.json.Value, alloc, hy2_bytes, .{});
+    defer hy2_json.deinit();
+    const hy2_obj = hy2_json.value.object;
+    try std.testing.expectEqualStrings(
+        "au\"th\\x",
+        hy2_obj.get("streamSettings").?.object.get("hysteriaSettings").?.object.get("auth").?.string,
+    );
+    const hy2_udp = hy2_obj.get("streamSettings").?.object.get("finalmask").?.object.get("udp").?.array.items[0].object;
+    try std.testing.expectEqualStrings("o\"b\\f", hy2_udp.get("settings").?.object.get("password").?.string);
+
+    // Shadowsocks: password contains a quote and a backslash.
+    const ss_raw =
+        "{\"_id\":\"3\",\"_rev\":1,\"type\":\"0\",\"name\":\"s\",\"server\":\"s.example\",\"port\":\"8388\"," ++
+        "\"method\":\"aes-256-gcm\",\"password\":\"p\\\"w\\\\2022\",\"ss_obfs\":\"0\"}";
+    var ss = try parseNodeRecordFromRawJson(alloc, ss_raw);
+    defer ss.deinit(alloc);
+    try std.testing.expect(try buildWebtestSsNative(alloc, ss, node_dir, meta_dir, runtime_cfg, null));
+    const ss_path = try std.fs.path.join(alloc, &.{ node_dir, "3_outbounds.json" });
+    defer alloc.free(ss_path);
+    const ss_bytes = try std.fs.cwd().readFileAlloc(alloc, ss_path, 1 << 20);
+    defer alloc.free(ss_bytes);
+    var ss_json = try std.json.parseFromSlice(std.json.Value, alloc, ss_bytes, .{});
+    defer ss_json.deinit();
+    const ss_server = ss_json.value.object.get("settings").?.object.get("servers").?.array.items[0].object;
+    try std.testing.expectEqualStrings("p\"w\\2022", ss_server.get("password").?.string);
 }
