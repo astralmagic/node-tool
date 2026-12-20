@@ -5443,8 +5443,7 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         "      \"address\": \"{s}\",\n" ++
         "      \"port\": {s},\n" ++
         "      \"password\": {s},\n" ++
-        "      \"method\": \"{s}\",\n" ++
-        "      \"uot\": {s}\n" ++
+        "      \"method\": \"{s}\"\n" ++
         "    }}]\n" ++
         "  }},\n" ++
         "  \"streamSettings\": {{\n" ++
@@ -5461,7 +5460,6 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         target_port,
         pass_buf.items,
         method.?,
-        if (obfs_mode != null) "true" else "false",
         network,
         tcp_settings_line,
         if (tcp_fast_open) "true" else "false",
