@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.19";
+const app_version = "0.1.20";
 const webtest_cache_gen_rev = "20261220_ss_http_upgrade";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
