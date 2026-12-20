@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const app_version = "0.1.18";
-const webtest_cache_gen_rev = "20261220_hy2_udphop_last";
+const app_version = "0.1.19";
+const webtest_cache_gen_rev = "20261220_ss_http_upgrade";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -3180,7 +3180,7 @@ fn allocSsHttpObfsTcpSettingsJson(allocator: std.mem.Allocator, host: ?[]const u
     if (host) |value| {
         if (value.len > 0) try writeJsonString(writer, value);
     }
-    try writer.writeAll("],\"User-Agent\":[\"Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/55.0.2883.75 Safari/537.36\"],\"Accept-Encoding\":[\"gzip, deflate\"],\"Connection\":[\"keep-alive\"],\"Pragma\":[\"no-cache\"]}}}}");
+    try writer.writeAll("],\"User-Agent\":[\"Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/55.0.2883.75 Safari/537.36\"],\"Accept-Encoding\":[\"gzip, deflate\"],\"Connection\":[\"Upgrade\"],\"Upgrade\":[\"websocket\"],\"Pragma\":[\"no-cache\"]}}}}");
     return try out.toOwnedSlice(allocator);
 }
 
@@ -5426,10 +5426,14 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         try allocator.dupe(u8, "null");
     defer allocator.free(tcp_settings);
     const tcp_settings_line = if (obfs_is_http)
-        try std.fmt.allocPrint(allocator, ",\n    \"tcpSettings\": {s}\n", .{tcp_settings})
+        try std.fmt.allocPrint(allocator, ",\n    \"tcpSettings\": {s}", .{tcp_settings})
     else
-        try allocator.dupe(u8, "\n");
+        try allocator.dupe(u8, "");
     defer allocator.free(tcp_settings_line);
+
+    var pass_buf = std.ArrayList(u8){};
+    defer pass_buf.deinit(allocator);
+    try writeJsonString(pass_buf.writer(allocator), password.?);
 
     const out_json = try std.fmt.allocPrint(allocator, "{{\n" ++
         "  \"tag\": \"proxy{s}\",\n" ++
@@ -5438,24 +5442,24 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         "    \"servers\": [{{\n" ++
         "      \"address\": \"{s}\",\n" ++
         "      \"port\": {s},\n" ++
-        "      \"password\": \"{s}\",\n" ++
+        "      \"password\": {s},\n" ++
         "      \"method\": \"{s}\",\n" ++
         "      \"uot\": {s}\n" ++
         "    }}]\n" ++
         "  }},\n" ++
         "  \"streamSettings\": {{\n" ++
-        "    \"network\": \"{s}\"{s}" ++
-        "  }},\n" ++
-        "  \"sockopt\": {{\n" ++
-        "    \"tcpFastOpen\": {s},\n" ++
-        "    \"tcpMptcp\": false,\n" ++
-        "    \"tcpcongestion\": \"bbr\"\n" ++
+        "    \"network\": \"{s}\"{s},\n" ++
+        "    \"sockopt\": {{\n" ++
+        "      \"tcpFastOpen\": {s},\n" ++
+        "      \"tcpMptcp\": false,\n" ++
+        "      \"tcpcongestion\": \"bbr\"\n" ++
+        "    }}\n" ++
         "  }}\n" ++
         "}}\n", .{
         node.id,
         target_addr,
         target_port,
-        password.?,
+        pass_buf.items,
         method.?,
         if (obfs_mode != null) "true" else "false",
         network,
@@ -8193,4 +8197,16 @@ test "Hysteria2 port normalization and finalmask keeps salamander before udphop"
     try std.testing.expect(std.mem.indexOf(u8, fm, "\"remotePorts\": \"58888-59388\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, fm, "\"interval\": 12") != null);
     try std.testing.expect(std.mem.indexOf(u8, fm, "\"udpHop\"") == null);
+}
+
+test "SS HTTP obfs tcpSettings emits simple-obfs compatible Upgrade headers" {
+    const alloc = std.testing.allocator;
+    const raw = try allocSsHttpObfsTcpSettingsJson(alloc, "cdn.example.com");
+    defer alloc.free(raw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    const headers = parsed.value.object.get("header").?.object.get("request").?.object.get("headers").?.object;
+    try std.testing.expectEqualStrings("Upgrade", headers.get("Connection").?.array.items[0].string);
+    try std.testing.expectEqualStrings("websocket", headers.get("Upgrade").?.array.items[0].string);
+    try std.testing.expectEqualStrings("cdn.example.com", headers.get("Host").?.array.items[0].string);
 }
