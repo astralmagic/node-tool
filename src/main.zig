@@ -3281,7 +3281,8 @@ fn allocHy2FinalmaskJson(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]c
             if (wrote_udp) try writer.writeAll(", ");
             try writer.writeAll("{\"type\": \"udphop\", \"settings\": {\"mode\": \"intervalLocal,intervalRemote\", \"remotePorts\": ");
             try writeJsonString(writer, hy2_port_value);
-            try writer.print(", \"interval\": {d}}}}", .{hop_interval});
+            try writer.print(", \"interval\": {d}", .{hop_interval});
+            try writer.writeAll("}}");
         }
         try writer.writeByte(']');
         wrote_field = true;
