@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const app_version = "0.1.17";
-const webtest_cache_gen_rev = "20260601_1";
+const app_version = "0.1.18";
+const webtest_cache_gen_rev = "20261220_hy2_udphop_last";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -2198,7 +2198,7 @@ fn keepLegacyTypeField(node_type: []const u8, key: []const u8) bool {
         return std.mem.eql(u8, key, "tuic_json");
     }
     if (std.mem.eql(u8, node_type, "8")) {
-        return stringIn(key, &.{ "hy2_server", "hy2_port", "hy2_pass", "hy2_up", "hy2_dl", "hy2_obfs", "hy2_obfs_pass", "hy2_sni", "hy2_pcs", "hy2_vcn", "hy2_ai", "hy2_tfo", "hy2_cg" });
+        return stringIn(key, &.{ "hy2_server", "hy2_port", "hy2_hop_interval", "hy2_pass", "hy2_up", "hy2_dl", "hy2_obfs", "hy2_obfs_pass", "hy2_sni", "hy2_pcs", "hy2_vcn", "hy2_ai", "hy2_tfo", "hy2_cg" });
     }
     if (std.mem.eql(u8, node_type, "9")) {
         return stringIn(key, &.{ "anytls_server", "anytls_port", "anytls_pass", "anytls_sni", "anytls_ai" });
@@ -3196,15 +3196,65 @@ fn allocHy2Congestion(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]cons
     return try allocator.dupe(u8, "bbr");
 }
 
-fn allocHy2FinalmaskJson(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]const u8, cg: ?[]const u8, hy2_port_value: []const u8, has_port_range: bool, obfs: ?[]const u8, obfs_pass: ?[]const u8) ![]u8 {
+fn normalizeHy2PortSpecAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    const trimmed_all = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed_all.len == 0) return error.InvalidHy2PortSpec;
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    var ports = std.mem.splitAny(u8, trimmed_all, ",/");
+    var first_item = true;
+    while (ports.next()) |raw_item| {
+        const item = std.mem.trim(u8, raw_item, " \t\r\n");
+        if (item.len == 0) return error.InvalidHy2PortSpec;
+        var bounds = std.mem.splitAny(u8, item, "-:");
+        var first_port: u16 = 0;
+        var bound_count: usize = 0;
+        if (!first_item) try out.append(allocator, ',');
+        first_item = false;
+        while (bounds.next()) |raw_bound| {
+            bound_count += 1;
+            if (bound_count > 2) return error.InvalidHy2PortSpec;
+            const bound = std.mem.trim(u8, raw_bound, " \t\r\n");
+            if (bound.len == 0 or std.mem.trim(u8, bound, "0123456789").len != 0) return error.InvalidHy2PortSpec;
+            const port = std.fmt.parseInt(u16, bound, 10) catch return error.InvalidHy2PortSpec;
+            if (port == 0) return error.InvalidHy2PortSpec;
+            if (first_port != 0) {
+                if (port < first_port) return error.InvalidHy2PortSpec;
+                try out.append(allocator, '-');
+            }
+            var pbuf: [8]u8 = undefined;
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&pbuf, "{d}", .{port}));
+            first_port = port;
+        }
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn hy2FirstPortSlice(normalized: []const u8) []const u8 {
+    return normalized[0 .. std.mem.indexOfAny(u8, normalized, ",-") orelse normalized.len];
+}
+
+fn parseHy2HopIntervalSeconds(raw: ?[]const u8) u31 {
+    const text = raw orelse return 30;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return 30;
+    const digits = if (trimmed[trimmed.len - 1] == 's' or trimmed[trimmed.len - 1] == 'S')
+        trimmed[0 .. trimmed.len - 1]
+    else
+        trimmed;
+    const val = std.fmt.parseInt(u31, digits, 10) catch return 30;
+    return if (val >= 5) val else 30;
+}
+
+fn allocHy2FinalmaskJson(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]const u8, cg: ?[]const u8, hy2_port_value: []const u8, has_port_range: bool, hop_interval: u31, obfs: ?[]const u8, obfs_pass: ?[]const u8) ![]u8 {
     const has_up = up != null and up.?.len > 0;
     const has_dl = dl != null and dl.?.len > 0;
     const has_obfs = obfs != null and std.mem.eql(u8, obfs.?, "1") and obfs_pass != null and obfs_pass.?.len > 0;
 
     const congestion = try allocHy2Congestion(allocator, up, dl, cg);
     defer allocator.free(congestion);
-    const has_quic_params = congestion.len > 0 or has_up or has_dl or has_port_range;
-    if (!has_quic_params and !has_obfs) return try allocator.dupe(u8, "");
+    const has_quic_params = congestion.len > 0 or has_up or has_dl;
+    if (!has_quic_params and !has_obfs and !has_port_range) return try allocator.dupe(u8, "");
 
     const up_value = if (has_up) try std.fmt.allocPrint(allocator, "{s}mbps", .{up.?}) else try allocator.dupe(u8, "");
     defer allocator.free(up_value);
@@ -3217,7 +3267,28 @@ fn allocHy2FinalmaskJson(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]c
     try writer.writeAll(",\n    \"finalmask\": {");
 
     var wrote_field = false;
+    // Xray v26.11.9 requires udphop LAST in finalmask.udp (after salamander) to avoid "incorrect index: 1 *udphop.Config".
+    if (has_obfs or has_port_range) {
+        try writer.writeAll("\"udp\": [");
+        var wrote_udp = false;
+        if (has_obfs) {
+            try writer.writeAll("{\"type\": \"salamander\", \"settings\": {\"password\": ");
+            try writeJsonString(writer, obfs_pass.?);
+            try writer.writeAll("}}");
+            wrote_udp = true;
+        }
+        if (has_port_range) {
+            if (wrote_udp) try writer.writeAll(", ");
+            try writer.writeAll("{\"type\": \"udphop\", \"settings\": {\"mode\": \"intervalLocal,intervalRemote\", \"remotePorts\": ");
+            try writeJsonString(writer, hy2_port_value);
+            try writer.print(", \"interval\": {d}}}}", .{hop_interval});
+        }
+        try writer.writeByte(']');
+        wrote_field = true;
+    }
+
     if (has_quic_params) {
+        if (wrote_field) try writer.writeAll(", ");
         try writer.writeAll("\"quicParams\": {");
         var wrote_quic_param = false;
         if (congestion.len > 0) {
@@ -3232,20 +3303,10 @@ fn allocHy2FinalmaskJson(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]c
         if (has_dl) {
             if (wrote_quic_param) try writer.writeAll(", ");
             try writer.print("\"brutalDown\": \"{s}\"", .{dl_value});
-            wrote_quic_param = true;
-        }
-        if (has_port_range) {
-            if (wrote_quic_param) try writer.writeAll(", ");
-            try writer.print("\"udpHop\": {{\"ports\": \"{s}\", \"interval\": 30}}", .{hy2_port_value});
         }
         try writer.writeByte('}');
-        wrote_field = true;
     }
 
-    if (has_obfs) {
-        if (wrote_field) try writer.writeAll(", ");
-        try writer.print("\"udp\": [{{\"type\": \"salamander\", \"settings\": {{\"password\": \"{s}\"}}}}]", .{obfs_pass.?});
-    }
     try writer.writeByte('}');
     return try out.toOwnedSlice(allocator);
 }
@@ -6075,6 +6136,8 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
     if (pass == null or pass.?.len == 0) return false;
     const hy2_port = try extractStringFieldAlloc(allocator, node.raw_json, "hy2_port");
     defer if (hy2_port) |value| allocator.free(value);
+    const hy2_hop_interval_raw = try extractStringFieldAlloc(allocator, node.raw_json, "hy2_hop_interval");
+    defer if (hy2_hop_interval_raw) |value| allocator.free(value);
     const up = try extractStringFieldAlloc(allocator, node.raw_json, "hy2_up");
     defer if (up) |value| allocator.free(value);
     const dl = try extractStringFieldAlloc(allocator, node.raw_json, "hy2_dl");
@@ -6098,14 +6161,14 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
     defer allocator.free(out_path);
     const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, node.id });
     defer allocator.free(meta_path);
-    const hy2_port_value = if (hy2_port != null and hy2_port.?.len > 0) hy2_port.? else node.port;
-    const has_port_range = std.mem.indexOfScalar(u8, hy2_port_value, ',') != null or std.mem.indexOfScalar(u8, hy2_port_value, '-') != null;
-    const settings_port_literal = if (has_port_range)
-        try allocator.dupe(u8, "null")
-    else
-        try allocator.dupe(u8, hy2_port_value);
+    const hy2_port_raw = if (hy2_port != null and hy2_port.?.len > 0) hy2_port.? else node.port;
+    const hy2_port_value = normalizeHy2PortSpecAlloc(allocator, hy2_port_raw) catch return false;
+    defer allocator.free(hy2_port_value);
+    const has_port_range = std.mem.indexOfAny(u8, hy2_port_value, ",-") != null;
+    const settings_port_literal = try allocator.dupe(u8, hy2FirstPortSlice(hy2_port_value));
     defer allocator.free(settings_port_literal);
-    const finalmask_value = try allocHy2FinalmaskJson(allocator, up, dl, cg, hy2_port_value, has_port_range, obfs, obfs_pass);
+    const hop_interval = parseHy2HopIntervalSeconds(hy2_hop_interval_raw);
+    const finalmask_value = try allocHy2FinalmaskJson(allocator, up, dl, cg, hy2_port_value, has_port_range, hop_interval, obfs, obfs_pass);
     defer allocator.free(finalmask_value);
     const out_json = try std.fmt.allocPrint(
         allocator,
@@ -8099,4 +8162,34 @@ test "port-specific reuse survives password rotation on a shared host" {
     try std.testing.expectEqualStrings("2", state.nodes[1].id);
     try std.testing.expectEqualStrings("443", state.nodes[1].port);
     try std.testing.expectEqual(@as(u64, 2), state.nodes[1].rev);
+}
+
+test "Hysteria2 port normalization and finalmask keeps salamander before udphop" {
+    const alloc = std.testing.allocator;
+    const p1 = try normalizeHy2PortSpecAlloc(alloc, "58888:59388");
+    defer alloc.free(p1);
+    try std.testing.expectEqualStrings("58888-59388", p1);
+    try std.testing.expectEqualStrings("58888", hy2FirstPortSlice(p1));
+
+    const p2 = try normalizeHy2PortSpecAlloc(alloc, "443/58888:59388");
+    defer alloc.free(p2);
+    try std.testing.expectEqualStrings("443,58888-59388", p2);
+    try std.testing.expectEqualStrings("443", hy2FirstPortSlice(p2));
+
+    try std.testing.expectError(error.InvalidHy2PortSpec, normalizeHy2PortSpecAlloc(alloc, "59388:58888"));
+    try std.testing.expectError(error.InvalidHy2PortSpec, normalizeHy2PortSpecAlloc(alloc, "0-443"));
+    try std.testing.expectError(error.InvalidHy2PortSpec, normalizeHy2PortSpecAlloc(alloc, "443-70000"));
+
+    const fm = try allocHy2FinalmaskJson(alloc, null, null, null, p1, true, 12, "1", "obfs-pw");
+    defer alloc.free(fm);
+    const wrapped = try std.fmt.allocPrint(alloc, "{{\"ok\": true{s}}}", .{fm});
+    defer alloc.free(wrapped);
+    const parsed_fm = try std.json.parseFromSlice(std.json.Value, alloc, wrapped, .{});
+    defer parsed_fm.deinit();
+    const sal_idx = std.mem.indexOf(u8, fm, "\"type\": \"salamander\"") orelse return error.TestUnexpectedResult;
+    const hop_idx = std.mem.indexOf(u8, fm, "\"type\": \"udphop\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(sal_idx < hop_idx);
+    try std.testing.expect(std.mem.indexOf(u8, fm, "\"remotePorts\": \"58888-59388\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fm, "\"interval\": 12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fm, "\"udpHop\"") == null);
 }
