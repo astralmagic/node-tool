@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.20";
+const app_version = "0.1.21";
 const webtest_cache_gen_rev = "20261220_ss_http_upgrade";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -1316,6 +1316,10 @@ fn runPruneExportSources(allocator: std.mem.Allocator, query: QueryOptions) !voi
             try kept_meta.appendSlice(allocator, line);
             try kept_meta.append(allocator, '\n');
             kept_count += 1;
+            continue;
+        }
+
+        if (!isSafePruneExportPath(meta_path, path)) {
             continue;
         }
 
@@ -4336,16 +4340,94 @@ fn replaceDirAtomic(target: []const u8, tmp_dir: []const u8, old_dir: []const u8
     std.fs.cwd().deleteTree(old_dir) catch {};
 }
 
+var atomic_tmp_seq: u32 = 0;
+
+fn isSafePruneExportPath(meta_path: []const u8, candidate_path: []const u8) bool {
+    if (candidate_path.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, candidate_path, 0) != null) return false;
+    var segs = std.mem.splitScalar(u8, candidate_path, '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    const meta_dir = std.fs.path.dirname(meta_path) orelse ".";
+    const cand_dir = std.fs.path.dirname(candidate_path) orelse ".";
+    if (!std.mem.eql(u8, cand_dir, meta_dir)) return false;
+
+    const base = std.fs.path.basename(candidate_path);
+    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return false;
+    if (std.mem.eql(u8, base, std.fs.path.basename(meta_path))) return false;
+    return std.mem.endsWith(u8, base, ".txt") or std.mem.endsWith(u8, base, ".jsonl");
+}
+
+fn isSafeNodeId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |c| {
+        const ok = (c >= '0' and c <= '9') or (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or c == '_' or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn parseValidPort(raw: []const u8) ?u16 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const port = std.fmt.parseInt(u16, trimmed, 10) catch return null;
+    if (port == 0) return null;
+    return port;
+}
+
+fn parseSafeAlterId(raw: ?[]const u8) u16 {
+    const text = raw orelse return 0;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return 0;
+    return std.fmt.parseInt(u16, trimmed, 10) catch 0;
+}
+
+fn parseSafeMuxConcurrency(enabled: bool, raw: ?[]const u8) i16 {
+    if (!enabled) return -1;
+    const text = raw orelse return 8;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return 8;
+    const val = std.fmt.parseInt(i16, trimmed, 10) catch return 8;
+    if (val < 1 or val > 1024) return 8;
+    return val;
+}
+
+fn writeFileAtomicWithMode(path: []const u8, content: []const u8, mode: std.fs.File.Mode) !void {
+    const allocator = std.heap.c_allocator;
+    const builtin_mod = @import("builtin");
+    const pid: usize = if (builtin_mod.os.tag == .linux) @intCast(std.os.linux.getpid()) else 0;
+    atomic_tmp_seq +%= 1;
+    const seq = atomic_tmp_seq;
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}.{d}", .{ path, pid, seq });
+    defer allocator.free(tmp_path);
+
+    var file = try std.fs.cwd().createFile(tmp_path, .{ .truncate = true, .exclusive = true, .mode = mode });
+    var renamed = false;
+    errdefer {
+        if (!renamed) {
+            std.fs.cwd().deleteFile(tmp_path) catch {};
+        }
+    }
+    {
+        defer file.close();
+        try file.writeAll(content);
+        file.chmod(mode) catch {};
+    }
+    try std.fs.cwd().rename(tmp_path, path);
+    renamed = true;
+}
+
 fn writeFileAtomic(path: []const u8, content: []const u8) !void {
-    var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
-    defer file.close();
-    try file.writeAll(content);
+    try writeFileAtomicWithMode(path, content, 0o644);
+}
+
+fn writeSecretFileAtomic(path: []const u8, content: []const u8) !void {
+    try writeFileAtomicWithMode(path, content, 0o600);
 }
 
 fn writeExecutableFileAtomic(path: []const u8, content: []const u8) !void {
-    var file = try std.fs.cwd().createFile(path, .{ .truncate = true, .mode = 0o755 });
-    defer file.close();
-    try file.writeAll(content);
+    try writeFileAtomicWithMode(path, content, 0o755);
 }
 
 fn upsertMetaValue(path: []const u8, key: []const u8, value: []const u8) !void {
@@ -5271,6 +5353,7 @@ fn loadWebtestRuntimeConfig(allocator: std.mem.Allocator, socket_path: []const u
 }
 
 fn buildWebtestNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig, obfs_start_ports: *const std.StringHashMap(u16)) !bool {
+    if (!isSafeNodeId(node.id)) return false;
     if (std.mem.eql(u8, node.type_id, "0")) {
         return try buildWebtestSsNative(allocator, node, node_dir, meta_dir, runtime_cfg, obfs_start_ports.get(node.id));
     }
@@ -5423,11 +5506,13 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
     const tcp_fast_open = !std.mem.eql(u8, runtime_cfg.linux_ver, "26") and std.mem.eql(u8, runtime_cfg.tfo, "1");
     const obfs_is_http = obfs_mode != null and std.mem.eql(u8, obfs_mode.?, "http");
     const obfs_is_tls = obfs_mode != null and std.mem.eql(u8, obfs_mode.?, "tls");
+    if (!isSafeNodeId(node.id)) return false;
     const target_addr = if (obfs_is_tls) "127.0.0.1" else node.server;
-    const target_port = if (obfs_is_tls)
-        try std.fmt.allocPrint(allocator, "{d}", .{obfs_start_port.?})
+    const target_port_num = if (obfs_is_tls)
+        obfs_start_port.?
     else
-        try allocator.dupe(u8, node.port);
+        (parseValidPort(node.port) orelse return false);
+    const target_port = try std.fmt.allocPrint(allocator, "{d}", .{target_port_num});
     defer allocator.free(target_port);
     const network = if (obfs_is_http) "tcp" else "raw";
     const tcp_settings = if (obfs_is_http)
@@ -5756,10 +5841,12 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
     const tcp_json = try allocator.dupe(u8, "null");
     defer allocator.free(tcp_json);
 
+    if (!isSafeNodeId(node.id)) return false;
+    const vmess_port = parseValidPort(node.port) orelse return false;
     const user_security = if (security_user != null and security_user.?.len > 0) security_user.? else "auto";
-    const alterid_value = if (alterid != null and alterid.?.len > 0) alterid.? else "0";
+    const alterid_num = parseSafeAlterId(alterid);
     const mux_enabled = mux_enable != null and std.mem.eql(u8, mux_enable.?, "1");
-    const mux_value = if (mux_enabled and mux_concurrency != null and mux_concurrency.?.len > 0) mux_concurrency.? else if (mux_enabled) "8" else "-1";
+    const mux_num = parseSafeMuxConcurrency(mux_enabled, mux_concurrency);
     const server_json = try allocJsonQuotedAlloc(allocator, node.server);
     defer allocator.free(server_json);
     const uuid_json = try allocJsonQuotedAlloc(allocator, uuid.?);
@@ -5776,16 +5863,16 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"vmess\",\n" ++
-            "  \"settings\": {{\"vnext\": [{{\"address\": {s}, \"port\": {s}, \"users\": [{{\"id\": {s}, \"alterId\": {s}, \"security\": {s}}}]}}]}},\n" ++
+            "  \"settings\": {{\"vnext\": [{{\"address\": {s}, \"port\": {d}, \"users\": [{{\"id\": {s}, \"alterId\": {d}, \"security\": {s}}}]}}]}},\n" ++
             "  \"streamSettings\": {{\"network\": {s}, \"security\": {s}, \"tlsSettings\": {s}, \"tcpSettings\": {s}, \"kcpSettings\": {s}, \"wsSettings\": {s}, \"httpSettings\": {s}, \"quicSettings\": {s}, \"grpcSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
-            "  \"mux\": {{\"enabled\": {s}, \"concurrency\": {s}}}\n" ++
+            "  \"mux\": {{\"enabled\": {s}, \"concurrency\": {d}}}\n" ++
             "}}\n",
         .{
             node.id,
             server_json,
-            node.port,
+            vmess_port,
             uuid_json,
-            alterid_value,
+            alterid_num,
             security_json,
             net_json,
             sec_json,
@@ -5798,7 +5885,7 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
             grpc_json,
             if (tcp_fast_open) "true" else "false",
             if (mux_enabled) "true" else "false",
-            mux_value,
+            mux_num,
         },
     );
     defer allocator.free(out_json);
@@ -6056,12 +6143,14 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     const sec_json = try allocJsonQuotedAlloc(allocator, sec);
     defer allocator.free(sec_json);
 
+    if (!isSafeNodeId(node.id)) return false;
+    const xray_port = parseValidPort(node.port) orelse return false;
     const out_json = try std.fmt.allocPrint(
         allocator,
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": {s},\n" ++
-            "  \"settings\": {{\"vnext\": [{{\"address\": {s}, \"port\": {s}, \"users\": [{s}]}}]}},\n" ++
+            "  \"settings\": {{\"vnext\": [{{\"address\": {s}, \"port\": {d}, \"users\": [{s}]}}]}},\n" ++
             "  \"streamSettings\": {{\"network\": {s}, \"security\": {s}, \"tlsSettings\": {s}, \"xtlsSettings\": null, \"realitySettings\": {s}, \"tcpSettings\": {s}, \"kcpSettings\": null, \"wsSettings\": {s}, \"httpSettings\": null, \"quicSettings\": null, \"grpcSettings\": {s}, \"httpupgradeSettings\": {s}, \"xhttpSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
             "  \"mux\": {{\"enabled\": false}}\n" ++
             "}}\n",
@@ -6069,7 +6158,7 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
             node.id,
             prot_json,
             server_json,
-            node.port,
+            xray_port,
             user_json,
             net_json,
             sec_json,
@@ -6140,13 +6229,15 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
     defer allocator.free(pcs_json);
     const vcn_json = try allocJsonQuotedAlloc(allocator, if (vcn) |value| value else "");
     defer allocator.free(vcn_json);
+    if (!isSafeNodeId(node.id)) return false;
+    const trojan_port = parseValidPort(node.port) orelse return false;
     const out_json = try std.fmt.allocPrint(
         allocator,
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"trojan\",\n" ++
             "  \"settings\": {{\n" ++
-            "    \"servers\": [{{\"address\": {s}, \"port\": {s}, \"password\": {s}}}]\n" ++
+            "    \"servers\": [{{\"address\": {s}, \"port\": {d}, \"password\": {s}}}]\n" ++
             "  }},\n" ++
             "  \"streamSettings\": {{\n" ++
             "    \"network\": {s},\n" ++
@@ -6163,7 +6254,7 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
         .{
             node.id,
             server_json,
-            node.port,
+            trojan_port,
             password_json,
             network_json,
             sni_json,
@@ -6343,7 +6434,7 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
     );
     defer allocator.free(out_json);
     try writeFileAtomic(out_path, out_json);
-    try writeFileAtomic(pass_path, anytls_pass.?);
+    try writeSecretFileAtomic(pass_path, anytls_pass.?);
 
     const start_script = try std.fmt.allocPrint(
         allocator,
@@ -8350,4 +8441,73 @@ test "native webtest outbounds JSON-serialize quoted credential bytes" {
     const ss_server = ss_json.value.object.get("settings").?.object.get("servers").?.array.items[0].object;
     try std.testing.expectEqualStrings("p\"w\\2022", ss_server.get("password").?.string);
     try std.testing.expect(ss_server.get("uot") == null);
+}
+
+test "prune-export-sources rejects path traversal and outside files" {
+    try std.testing.expect(isSafePruneExportPath("/tmp/sub/local_split_meta.tsv", "/tmp/sub/local_sub_1.txt"));
+    try std.testing.expect(isSafePruneExportPath("/tmp/sub/meta.tsv", "/tmp/sub/stale.jsonl"));
+    try std.testing.expect(!isSafePruneExportPath("/tmp/sub/meta.tsv", "/etc/passwd"));
+    try std.testing.expect(!isSafePruneExportPath("/tmp/sub/meta.tsv", "/tmp/sub/../other.txt"));
+    try std.testing.expect(!isSafePruneExportPath("/tmp/sub/meta.tsv", "/tmp/sub/nested/stale.txt"));
+    try std.testing.expect(!isSafePruneExportPath("/tmp/sub/meta.tsv", "/tmp/sub/meta.tsv"));
+    try std.testing.expect(!isSafePruneExportPath("/tmp/sub/meta.tsv", "/tmp/sub/script.sh"));
+}
+
+test "native webtest builders validate numeric fields and write anytls pass 0600" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("nodes");
+    try tmp.dir.makePath("meta");
+    const root = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(root);
+    const node_dir = try std.fs.path.join(alloc, &.{ root, "nodes" });
+    defer alloc.free(node_dir);
+    const meta_dir = try std.fs.path.join(alloc, &.{ root, "meta" });
+    defer alloc.free(meta_dir);
+
+    var runtime_cfg = WebtestRuntimeConfig{
+        .linux_ver = try alloc.dupe(u8, "41"),
+        .tfo = try alloc.dupe(u8, "0"),
+        .resolv_mode = try alloc.dupe(u8, "1"),
+        .resolver = try alloc.dupe(u8, "-1"),
+    };
+    defer runtime_cfg.deinit(alloc);
+
+    // Non-numeric port must be rejected rather than injected into JSON.
+    const bad_port_raw =
+        "{\"_id\":\"10\",\"_rev\":1,\"type\":\"3\",\"name\":\"v\",\"server\":\"v.example\",\"port\":\"443,\\\"injected\\\":1\"," ++
+        "\"v2ray_uuid\":\"11111111-1111-1111-1111-111111111111\"}";
+    var bad_port = try parseNodeRecordFromRawJson(alloc, bad_port_raw);
+    defer bad_port.deinit(alloc);
+    try std.testing.expect(!(try buildWebtestVmessNative(alloc, bad_port, node_dir, meta_dir, runtime_cfg)));
+
+    // Non-numeric alterId/mux must sanitize to safe integers.
+    const vmess_raw =
+        "{\"_id\":\"11\",\"_rev\":1,\"type\":\"3\",\"name\":\"v\",\"server\":\"v.example\",\"port\":\"443\"," ++
+        "\"v2ray_uuid\":\"11111111-1111-1111-1111-111111111111\",\"v2ray_alterid\":\"0,\\\"x\\\":1\"," ++
+        "\"v2ray_mux_enable\":\"1\",\"v2ray_mux_concurrency\":\"8,\\\"y\\\":2\"}";
+    var vmess = try parseNodeRecordFromRawJson(alloc, vmess_raw);
+    defer vmess.deinit(alloc);
+    try std.testing.expect(try buildWebtestVmessNative(alloc, vmess, node_dir, meta_dir, runtime_cfg));
+    const vmess_path = try std.fs.path.join(alloc, &.{ node_dir, "11_outbounds.json" });
+    defer alloc.free(vmess_path);
+    const vmess_bytes = try std.fs.cwd().readFileAlloc(alloc, vmess_path, 1 << 20);
+    defer alloc.free(vmess_bytes);
+    var vmess_json = try std.json.parseFromSlice(std.json.Value, alloc, vmess_bytes, .{});
+    defer vmess_json.deinit();
+    try std.testing.expectEqual(@as(i64, 0), vmess_json.value.object.get("settings").?.object.get("vnext").?.array.items[0].object.get("users").?.array.items[0].object.get("alterId").?.integer);
+    try std.testing.expectEqual(@as(i64, 8), vmess_json.value.object.get("mux").?.object.get("concurrency").?.integer);
+
+    // AnyTLS pass file must be written with mode 0600.
+    const anytls_raw =
+        "{\"_id\":\"12\",\"_rev\":1,\"type\":\"9\",\"name\":\"a\",\"anytls_server\":\"a.example\",\"anytls_port\":\"443\"," ++
+        "\"anytls_pass\":\"top-secret\"}";
+    var anytls = try parseNodeRecordFromRawJson(alloc, anytls_raw);
+    defer anytls.deinit(alloc);
+    try std.testing.expect(try buildWebtestAnyTlsNative(alloc, anytls, node_dir, meta_dir, runtime_cfg, 18080));
+    const pass_path = try std.fs.path.join(alloc, &.{ node_dir, "12_anytls.pass" });
+    defer alloc.free(pass_path);
+    const stat = try std.fs.cwd().statFile(pass_path);
+    try std.testing.expectEqual(@as(std.fs.File.Mode, 0o600), stat.mode & 0o777);
 }
