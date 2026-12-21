@@ -1301,6 +1301,10 @@ fn runPruneExportSources(allocator: std.mem.Allocator, query: QueryOptions) !voi
     }
     var kept_count: usize = 0;
 
+    const meta_dir_path = std.fs.path.dirname(meta_path) orelse ".";
+    var meta_dir_handle = std.fs.cwd().openDir(meta_dir_path, .{}) catch null;
+    defer if (meta_dir_handle) |*d| d.close();
+
     var line_iter = std.mem.splitScalar(u8, meta_bytes, '\n');
     while (line_iter.next()) |raw_line| {
         const line = std.mem.trimRight(u8, raw_line, "\r");
@@ -1323,7 +1327,11 @@ fn runPruneExportSources(allocator: std.mem.Allocator, query: QueryOptions) !voi
             continue;
         }
 
-        std.fs.cwd().deleteFile(path) catch {};
+        if (meta_dir_handle) |*dir| {
+            dir.deleteFile(std.fs.path.basename(path)) catch {};
+        } else {
+            std.fs.cwd().deleteFile(path) catch {};
+        }
         try removed.append(allocator, .{
             .source = try allocator.dupe(u8, "subscribe"),
             .key = try allocator.dupe(u8, key),
@@ -3090,7 +3098,7 @@ fn writePrettyJsonStripNullsFile(allocator: std.mem.Allocator, path: []const u8,
     defer allocator.free(pretty);
     const with_newline = try std.fmt.allocPrint(allocator, "{s}\n", .{pretty});
     defer allocator.free(with_newline);
-    try writeFileAtomic(path, with_newline);
+    try writeSecretFileAtomic(path, with_newline);
 }
 
 fn wrapUserOutboundJsonAlloc(allocator: std.mem.Allocator, user_json: []const u8, target_addr: []const u8, tag_name: []const u8) !?[]u8 {
@@ -4247,7 +4255,7 @@ fn warmJsonCache(allocator: std.mem.Allocator, nodes: []const NodeRecord) !usize
     for (nodes) |node| {
         const file_path = try std.fmt.allocPrint(allocator, "{s}/{s}.json", .{ tmp_dir, node.id });
         defer allocator.free(file_path);
-        try writeFileAtomic(file_path, node.raw_json);
+        try writeSecretFileAtomic(file_path, node.raw_json);
     }
     try writeJsonIndexFile(allocator, tmp_dir, nodes);
     try replaceDirAtomic(cache_dir, tmp_dir, old_dir);
@@ -4271,7 +4279,7 @@ fn warmEnvCache(allocator: std.mem.Allocator, nodes: []const NodeRecord) !usize 
         defer allocator.free(env_path);
         const env_content = try renderNodeEnvAlloc(allocator, node.raw_json);
         defer allocator.free(env_content);
-        try writeFileAtomic(env_path, env_content);
+        try writeSecretFileAtomic(env_path, env_content);
 
         if (std.mem.eql(u8, node.type_id, "0")) {
             if (containsSsObfs(node.raw_json)) {
@@ -4371,6 +4379,9 @@ fn isSafeNodeId(id: []const u8) bool {
 fn parseValidPort(raw: []const u8) ?u16 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return null;
+    for (trimmed) |ch| {
+        if (ch < '0' or ch > '9') return null;
+    }
     const port = std.fmt.parseInt(u16, trimmed, 10) catch return null;
     if (port == 0) return null;
     return port;
@@ -4397,25 +4408,35 @@ fn writeFileAtomicWithMode(path: []const u8, content: []const u8, mode: std.fs.F
     const allocator = std.heap.c_allocator;
     const builtin_mod = @import("builtin");
     const pid: usize = if (builtin_mod.os.tag == .linux) @intCast(std.os.linux.getpid()) else 0;
-    atomic_tmp_seq +%= 1;
-    const seq = atomic_tmp_seq;
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}.{d}", .{ path, pid, seq });
-    defer allocator.free(tmp_path);
+    const max_attempts: usize = 16;
+    var attempt: usize = 0;
+    while (attempt < max_attempts) : (attempt += 1) {
+        atomic_tmp_seq +%= 1;
+        const seq = atomic_tmp_seq;
+        const nonce: u32 = @truncate(@as(u128, @bitCast(std.time.nanoTimestamp())) ^ (@as(u128, seq) *% 2654435761));
+        const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}.{d}.{x}", .{ path, pid, seq, nonce });
+        defer allocator.free(tmp_path);
 
-    var file = try std.fs.cwd().createFile(tmp_path, .{ .truncate = true, .exclusive = true, .mode = mode });
-    var renamed = false;
-    errdefer {
-        if (!renamed) {
-            std.fs.cwd().deleteFile(tmp_path) catch {};
+        var file = std.fs.cwd().createFile(tmp_path, .{ .truncate = true, .exclusive = true, .mode = mode }) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        var renamed = false;
+        errdefer {
+            if (!renamed) {
+                std.fs.cwd().deleteFile(tmp_path) catch {};
+            }
         }
+        {
+            defer file.close();
+            try file.writeAll(content);
+            file.chmod(mode) catch {};
+        }
+        try std.fs.cwd().rename(tmp_path, path);
+        renamed = true;
+        return;
     }
-    {
-        defer file.close();
-        try file.writeAll(content);
-        file.chmod(mode) catch {};
-    }
-    try std.fs.cwd().rename(tmp_path, path);
-    renamed = true;
+    return error.PathAlreadyExists;
 }
 
 fn writeFileAtomic(path: []const u8, content: []const u8) !void {
@@ -5507,11 +5528,11 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
     const obfs_is_http = obfs_mode != null and std.mem.eql(u8, obfs_mode.?, "http");
     const obfs_is_tls = obfs_mode != null and std.mem.eql(u8, obfs_mode.?, "tls");
     if (!isSafeNodeId(node.id)) return false;
+    const remote_port_num = parseValidPort(node.port) orelse return false;
+    const remote_port_text = try std.fmt.allocPrint(allocator, "{d}", .{remote_port_num});
+    defer allocator.free(remote_port_text);
     const target_addr = if (obfs_is_tls) "127.0.0.1" else node.server;
-    const target_port_num = if (obfs_is_tls)
-        obfs_start_port.?
-    else
-        (parseValidPort(node.port) orelse return false);
+    const target_port_num = if (obfs_is_tls) obfs_start_port.? else remote_port_num;
     const target_port = try std.fmt.allocPrint(allocator, "{d}", .{target_port_num});
     defer allocator.free(target_port);
     const network = if (obfs_is_http) "tcp" else "raw";
@@ -5564,13 +5585,13 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         if (tcp_fast_open) "true" else "false",
     });
     defer allocator.free(out_json);
-    try writeFileAtomic(out_path, out_json);
+    try writeSecretFileAtomic(out_path, out_json);
 
     if (obfs_is_tls) {
         const value = obfs_mode.?;
         const server_quoted = try shellQuoteAlloc(allocator, node.server);
         defer allocator.free(server_quoted);
-        const remote_port_quoted = try shellQuoteAlloc(allocator, node.port);
+        const remote_port_quoted = try shellQuoteAlloc(allocator, remote_port_text);
         defer allocator.free(remote_port_quoted);
         const obfs_quoted = try shellQuoteAlloc(allocator, value);
         defer allocator.free(obfs_quoted);
@@ -5609,7 +5630,7 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         try writeExecutableFileAtomic(start_path, start_script);
 
         const stop_script = try std.fmt.allocPrint(allocator, "#!/bin/sh\n" ++
-            "_pid=$(ps -w | grep \"wt-obfs\" | grep -w {s} | grep -w {s} | grep -w {d} | awk '{{print $1}}' | sed -n '1p')\n" ++
+            "_pid=$(ps -w | grep \"wt-obfs\" | grep -w -- {s} | grep -w -- {s} | grep -w -- {d} | awk '{{print $1}}' | sed -n '1p')\n" ++
             "if [ -n \"${{_pid}}\" ]; then\n" ++
             "    kill -9 ${{_pid}}\n" ++
             "fi\n", .{
@@ -5652,6 +5673,7 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
 }
 
 fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig) !bool {
+    if (!isSafeNodeId(node.id)) return false;
     const use_json = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_use_json");
     defer if (use_json) |value| allocator.free(value);
     if (use_json != null and std.mem.eql(u8, use_json.?, "1")) {
@@ -5669,7 +5691,7 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
         const wrapped = try wrapUserOutboundJsonAlloc(allocator, user_json.?, node.server, tag_name);
         if (wrapped == null) return false;
         defer allocator.free(wrapped.?);
-        try writeFileAtomic(out_path, wrapped.?);
+        try writeSecretFileAtomic(out_path, wrapped.?);
 
         const meta = try std.fmt.allocPrint(
             allocator,
@@ -5902,6 +5924,7 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
 }
 
 fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig) !bool {
+    if (!isSafeNodeId(node.id)) return false;
     const use_json = try extractStringFieldAlloc(allocator, node.raw_json, "xray_use_json");
     defer if (use_json) |value| allocator.free(value);
     if (use_json != null and std.mem.eql(u8, use_json.?, "1")) {
@@ -5919,7 +5942,7 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
         const wrapped = try wrapUserOutboundJsonAlloc(allocator, user_json.?, node.server, tag_name);
         if (wrapped == null) return false;
         defer allocator.free(wrapped.?);
-        try writeFileAtomic(out_path, wrapped.?);
+        try writeSecretFileAtomic(out_path, wrapped.?);
 
         const meta = try std.fmt.allocPrint(
             allocator,
@@ -6186,6 +6209,7 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
 }
 
 fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig) !bool {
+    if (!isSafeNodeId(node.id)) return false;
     const password = try extractStringFieldAlloc(allocator, node.raw_json, "trojan_uuid");
     defer if (password) |value| allocator.free(value);
     if (password == null or password.?.len == 0) return false;
@@ -6265,7 +6289,7 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
         },
     );
     defer allocator.free(out_json);
-    try writeFileAtomic(out_path, out_json);
+    try writeSecretFileAtomic(out_path, out_json);
 
     const meta = try std.fmt.allocPrint(
         allocator,
@@ -6278,6 +6302,7 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
 }
 
 fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig) !bool {
+    if (!isSafeNodeId(node.id)) return false;
     const pass = try extractStringFieldAlloc(allocator, node.raw_json, "hy2_pass");
     defer if (pass) |value| allocator.free(value);
     if (pass == null or pass.?.len == 0) return false;
@@ -6354,7 +6379,7 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
         },
     );
     defer allocator.free(out_json);
-    try writeFileAtomic(out_path, out_json);
+    try writeSecretFileAtomic(out_path, out_json);
 
     const meta = try std.fmt.allocPrint(
         allocator,
@@ -6374,6 +6399,10 @@ fn anytlsServerAddrAlloc(allocator: std.mem.Allocator, server: []const u8, port:
 }
 
 fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig, start_port_opt: ?u16) !bool {
+    if (!isSafeNodeId(node.id)) return false;
+    const remote_port_num = parseValidPort(node.port) orelse return false;
+    const remote_port_text = try std.fmt.allocPrint(allocator, "{d}", .{remote_port_num});
+    defer allocator.free(remote_port_text);
     const start_port = start_port_opt orelse return false;
     const anytls_pass = try extractStringFieldAlloc(allocator, node.raw_json, "anytls_pass");
     defer if (anytls_pass) |value| allocator.free(value);
@@ -6396,7 +6425,7 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
     defer allocator.free(pid_path);
     const port_text = try std.fmt.allocPrint(allocator, "{d}", .{start_port});
     defer allocator.free(port_text);
-    const server_addr = try anytlsServerAddrAlloc(allocator, node.server, node.port);
+    const server_addr = try anytlsServerAddrAlloc(allocator, node.server, remote_port_text);
     defer allocator.free(server_addr);
     const server_addr_q = try shellQuoteAlloc(allocator, server_addr);
     defer allocator.free(server_addr_q);
